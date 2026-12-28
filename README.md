@@ -106,6 +106,7 @@ Compared with the Rust version:
 - WebSocket connections that an actor opens itself.
 - Restoring a large actor page by page: here an actor is downloaded whole before its first event.
 - Spreading and rebalancing actors by load: an actor lives where it was first used.
+- Cron expressions with seconds: here they have five fields.
 - A time limit for a single SQL statement, and renewing the lease of a queue batch while a slow
   handler runs.
 - Giving actors up on `SIGTERM`: other nodes wait for the lease to run out.
