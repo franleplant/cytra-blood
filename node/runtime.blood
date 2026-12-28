@@ -167,7 +167,11 @@ fn Node.run_gated(n: Node, i: u64, key: str, code: u8, body: [u8], chain: Vec<st
     let s: view Slot = n.slots[i]
     let resident = Mutex.with(s.body, { b => b.db.len() > 0 && b.key == key }) && !Mutex.with(s.proof, { p => p.fenced })
     if !resident {
-        if nested { fail unavailable("$key left this node during the call") }
+        if nested {
+            // The waiting event runs where the cell lives; this node may not have known where.
+            if n.other_owner(key)? is .Some(a) { return .Remote(a) }
+            fail unavailable("$key left this node during the call")
+        }
         n.check_lease()?
         if n.make_resident(s, key)? is .Some(a) { return .Remote(a) }
         if key.starts_with("actor/") && Mutex.with(s.body, { mut b => query(mut b, "SELECT 1 FROM _cytra_ws LIMIT 1", [])?.len() }) > 0 {

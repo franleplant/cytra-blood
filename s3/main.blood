@@ -1,10 +1,13 @@
 /// `local_s3`: a small S3-compatible server for running Cytra offline. Signatures are not checked,
 /// so keep it on loopback.
 ///
-///   local_s3 --data DIR --listen 127.0.0.1:9000 --bucket NAME [--memory]
+///   local_s3 --data DIR --listen 127.0.0.1:9000 --bucket NAME [--memory] [--delay-ms N] [--log]
+///
+/// `--memory` keeps objects in memory, `--delay-ms` answers later, as a distant bucket would, and
+/// `--log` prints every request.
 namespace local_s3
 
-pub linear struct Client { store: Shared<Store>, fd: std.os.Fd }
+pub linear struct Client { store: Shared<Store>, fd: std.os.Fd, delay_ms: i64, log: bool }
 
 fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
 
@@ -46,8 +49,10 @@ fn list(s: Store, bucket: str, url: str) -> web.Response fails { Error } {
 
 fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
+struct Moment { year: i64, month: i64, day: i64, days: i64, time: str }
+
 /// Civil date from Unix time (Howard Hinnant's algorithm).
-fn iso(ms: i64) -> str {
+fn moment(ms: i64) -> Moment {
     let secs = ms / 1000
     let days = secs / 86400
     let rem = secs % 86400
@@ -57,10 +62,24 @@ fn iso(ms: i64) -> str {
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
     let mp = (5 * doy + 2) / 153
-    let d = doy - (153 * mp + 2) / 5 + 1
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }
-    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
-    "$y-${two(m)}-${two(d)}T${two(rem / 3600)}:${two(rem / 60 % 60)}:${two(rem % 60)}.000Z"
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Moment {
+        year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: doy - (153 * mp + 2) / 5 + 1, days,
+        time: "${two(rem / 3600)}:${two(rem / 60 % 60)}:${two(rem % 60)}"
+    }
+}
+/// The form that listings use.
+fn iso(ms: i64) -> str {
+    let t = moment(ms)
+    "${t.year}-${two(t.month)}-${two(t.day)}T${t.time}.000Z"
+}
+/// The form that headers use.
+fn http_date(ms: i64) -> str {
+    let t = moment(ms)
+    // 1970-01-01 was a Thursday.
+    let day = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(t.days % 7).to_u64()]
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(t.month - 1).to_u64()]
+    "$day, ${two(t.day)} $month ${t.year} ${t.time} GMT"
 }
 
 /// `bytes=a-b`, `a-` or `-n` as a half-open range of `size` bytes.
@@ -82,7 +101,7 @@ fn range_of(spec: str, size: u64) -> Option<(u64, u64)> fails { Error } {
 
 fn with_meta(mut r: web.Response, m: Meta) {
     r.push_header("etag", m.etag)
-    r.push_header("last-modified", iso(m.modified_ms))
+    r.push_header("last-modified", http_date(m.modified_ms))
     r.push_header("accept-ranges", "bytes")
 }
 
@@ -142,19 +161,25 @@ fn handle(s: Store, q: web.Request) -> (web.Response, u64) needs { std.sys.Fs, s
     }
 }
 
-fn serve_conn(s: Store, mut c: web.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { web.Error } {
+/// `delay_ms` stands for the distance to a real object store.
+fn serve_conn(s: Store, mut c: web.Conn, delay_ms: i64, log: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { web.Error } {
     while true {
         let got = c.read_request() catch { web.Error.Closed => return, _ => ? }
+        if log { std.sys.Stdio.eprintln("${got.msg.method} ${got.msg.url} ${got.msg.body.len()}") }
+        if delay_ms > 0 {
+            let never = std.sync.Semaphore.new(0)
+            let _ = never.acquire_timeout(1, std.time.Duration { ns: delay_ms * 1_000_000 })
+        }
         let (r, length) = handle(s, got.msg) catch { e => (error_response(e), 0u64) }
         c.write_response(r, got.msg.method == "HEAD", length, got.close)?
         if got.close { return }
     }
 }
 
-fn client_main(move a: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
-    let Client { store, fd } = move a
+fn client_main(move a: Client) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let Client { store, fd, delay_ms, log } = move a
     let c = web.Conn.new(move fd)
-    Shared.with(store, { s => serve_conn(s, mut c) ?? () })
+    Shared.with(store, { s => serve_conn(s, mut c, delay_ms, log) ?? () })
     web.Conn.close(move c)
     Shared.release_with(move store, { move s => Store.close(move s) })
 }
@@ -173,7 +198,9 @@ pub fn main() fails { std.sys.IoError, std.Malformed, Error } {
         let listen = flag("--listen", "127.0.0.1:9000")
         let opened = Store.open(data, std.os.args().contains("--memory"))?
         let bucket = flag("--bucket", "")
+        let delay_ms = std.num.parse_i64(flag("--delay-ms", "0")) ?? 0
         if bucket.len() > 0 { opened.create_bucket(bucket) catch { e => std.sys.Stdio.eprintln("bucket: $e") } }
+        let log = std.os.args().contains("--log")
         let store = Shared.new(move opened)
         defer Shared.release_with(move store, { move s => Store.close(move s) })
         let l = std.sys.Net.listen(std.sys.SocketAddr.parse(listen)?, std.sys.ListenOptions { backlog: 1024 })?
@@ -184,11 +211,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed, Error } {
         while true {
             let fd = std.sys.Net.accept(l)?
             web.reap(mut threads)
-            match move std.sys.Thread.spawn(Client { store: store.share(), fd: move fd }, web.conn_thread(), { move a => client_main(move a) }) {
+            match move std.sys.Thread.spawn(Client { store: store.share(), fd: move fd, delay_ms, log }, web.conn_thread(), { move a => client_main(move a) }) {
                 .Ok(t) => threads.push_linear(move t)
                 .Err(e) => {
                     let std.sys.Thread.SpawnError { arg, error } = move e
-                    let Client { store: again, fd: unused } = move arg
+                    let Client { store: again, fd: unused, delay_ms: _, log: _ } = move arg
                     std.sys.Net.close_quiet(move unused)
                     Shared.release_with(move again, { move s => Store.close(move s) })
                 }

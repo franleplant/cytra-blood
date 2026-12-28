@@ -1,0 +1,115 @@
+/// The measurements. Each prints one line: name, requests per second, median and 99th percentile
+/// latency in microseconds, and requests that did not succeed.
+namespace bench
+
+fn line(name: str, o: Outcome) needs { std.sys.Stdio } {
+    let lost: u64 = o.refused
+    for u in o.unknown { lost += u }
+    say("$name\t${o.rate()}\t${o.latency_us(500)}\t${o.latency_us(990)}\t$lost")
+}
+
+fn ms_since(t: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - t) / 1_000_000 }
+
+/// Starts the only node and returns the milliseconds until `url` answers 200.
+fn cold(mut f: Fleet, url: str) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Poll } fails { Bad } {
+    let t = std.sys.Clock.now()
+    f.start(1)?
+    while get(f.public(1), url).status != 200 {
+        if ms_since(t) > 20_000 { fail bad("the node does not serve $url") }
+        pause(2)
+    }
+    ms_since(t)
+}
+
+pub fn measure(o: Options, ms: u64) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    // A long lease, so that a busy machine does not end one.
+    let o2 = Options { ttl_ms: 15_000, ..o.clone() }
+    let f = Fleet.open(o2, [])?
+    let r = try counters(mut f, ms)
+    Fleet.close(move f)
+    r?
+    let g = Fleet.open(o2, [])?
+    let d = try databases(mut g, ms)
+    Fleet.close(move g)
+    d?
+    let h = Fleet.open(o2, [])?
+    let c = try rooms(mut h, ms)
+    Fleet.close(move h)
+    c?
+    let t = Fleet.open(o2, [])?
+    let e = try three_nodes(mut t, ms)
+    Fleet.close(move t)
+    e?
+}
+
+fn counters(mut f: Fleet, ms: u64) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.deploy("counter", [])?
+    say("cold start, ms\t${cold(mut f, "/hello")?}")
+    say("memory after start, KiB\t${f.memory_kib(1)}")
+    let p = f.public(1)
+    let one: Vec<u16> = [p]
+    // Warm up, and create the actors that the runs use.
+    let _ = run(Plan { ports: one.clone(), url: "/counter/m{k}/inc", clients: 16, keys: 64, each: 40 })
+    line("entry point only, 32 clients", run(Plan { ports: one.clone(), method: "GET", url: "/hello", clients: 32, ms }))
+    line("read one actor, 1 client", run(Plan { ports: one.clone(), method: "GET", url: "/counter/m0", clients: 1, ms }))
+    line("read 64 actors, 32 clients", run(Plan { ports: one.clone(), method: "GET", url: "/counter/m{k}", clients: 32, keys: 64, ms }))
+    line("write one actor, 1 client", run(Plan { ports: one.clone(), url: "/counter/m0/inc", clients: 1, ms }))
+    line("write one actor, 32 clients", run(Plan { ports: one.clone(), url: "/counter/m0/inc", clients: 32, ms }))
+    line("write 64 actors, 64 clients", run(Plan { ports: one.clone(), url: "/counter/m{k}/inc", clients: 64, keys: 64, ms }))
+    line("KV put, 32 clients", run(Plan { ports: one.clone(), method: "PUT", url: "/kv/k{k}", body: "value {u}", clients: 32, keys: 1000, ms }))
+    line("first write of 1024 new actors, 32 clients", run(Plan { ports: one, url: "/counter/new-{u}/inc", clients: 32, each: 32 }))
+    say("memory after the runs, KiB\t${f.memory_kib(1)}")
+    // The node comes back with an empty disk: everything is restored from the bucket.
+    f.kill(1)
+    std.sys.Fs.remove_tree("${f.o.dir}/n1") catch { e => fail bad(io_error(e)) }
+    let t = std.sys.Clock.now()
+    f.start(1)?
+    let first = post(p, "/counter/m0/inc", "")
+    say("kill -9, empty disk, first write, ms\t${ms_since(t)}\t(status ${first.status})")
+}
+
+fn databases(mut f: Fleet, ms: u64) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.deploy("assets-d1", [])?
+    let _ = cold(mut f, "/style.css")?
+    f.migrate("assets-d1", "DB")?
+    let one: Vec<u16> = [f.public(1)]
+    line("static asset, 32 clients", run(Plan { ports: one.clone(), method: "GET", url: "/style.css", clients: 32, ms }))
+    line("D1 point query, 32 clients", run(Plan { ports: one.clone(), method: "GET", url: "/api/notes/1", clients: 32, ms }))
+    line("D1 update, 32 clients", run(Plan { ports: one, method: "PUT", url: "/api/notes/1", body: "text {u}", clients: 32, ms }))
+}
+
+/// Writes on three nodes. The Rust version can acknowledge from the disks of the other nodes; this
+/// one always waits for the bucket.
+fn three_nodes(mut f: Fleet, ms: u64) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.deploy("counter", [])?
+    for n in 1..4 { f.start(n.to_u16())? }
+    let all: Vec<u16> = [f.public(1), f.public(2), f.public(3)]
+    // The nodes have to find each other first.
+    pause(3000)
+    let _ = run(Plan { ports: all.clone(), url: "/counter/m{k}/inc", clients: 16, keys: 64, each: 40 })
+    line("3 nodes: write one actor, 1 client", run(Plan { ports: all.clone(), url: "/counter/m0/inc", clients: 1, ms }))
+    line("3 nodes: write 64 actors, 64 clients", run(Plan { ports: all, url: "/counter/m{k}/inc", clients: 64, keys: 64, ms }))
+}
+
+/// One client talks to itself through a room, each message stored before it is sent back.
+fn rooms(mut f: Fleet, ms: u64) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.deploy("chat", [])?
+    f.start(1)?
+    let s = Socket.open(f.public(1), "/room/r/ws?user=u")?
+    let o = Outcome { acked: [0], unknown: [0] }
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < ms * 1_000_000 {
+        let t = std.sys.Clock.now()
+        s.say("x")
+        if s.next(10_000) == .Text("u: x") {
+            o.acked[0] += 1
+            o.latency.push(std.sys.Clock.now() - t)
+        } else {
+            o.unknown[0] += 1
+        }
+    }
+    o.elapsed_ns = std.sys.Clock.now() - started
+    o.latency.sort()
+    line("WebSocket message, stored and sent back, 1 client", o)
+    Socket.drop(move s)
+}

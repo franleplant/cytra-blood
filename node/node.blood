@@ -28,6 +28,8 @@ pub struct Slot {
     gate: std.sync.Semaphore
     /// Held by the thread that uploads the cell's pending changes.
     upload: std.sync.Semaphore
+    /// Gets a permit for each thread that waited for an upload, when it ends.
+    uploaded: std.sync.Semaphore
     /// Held while messages go out to WebSocket clients, to keep their order.
     out: std.sync.Semaphore
     body: Mutex<Body>
@@ -70,6 +72,9 @@ pub fn Body.new() -> Body { Body { db: Vec.new_linear<bsqlite.Database>(), wal: 
 /// What the cell still has to make durable, and what it has.
 pub struct Proof {
     pending: Changes = Changes {}
+    uploading: bool = false
+    /// Threads that wait for the upload that runs.
+    waiting: u64 = 0
     /// The version of `own.json` under which this node may write.
     own: str = ""
     epoch: u64 = 0

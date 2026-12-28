@@ -166,6 +166,9 @@ fn socket_call(mut b: Body, key: str, code: u8, args: [u8]) -> std.bytes.Bytes n
         }
         cytra.op.WS_CLOSE => {
             let (conn, lo, hi, reason) = try { (r.str(args)?, r.byte(args)?, r.byte(args)?, r.str(args)?) } catch { _ => fail malformed() }
+            // It is gone for the actor at once, and brings no close event.
+            begin(mut b)?
+            let _ = run(mut b, "DELETE FROM _cytra_ws WHERE id = ?", [bsqlite.OwnedVal.text(conn)])?
             b.sends.push(Outgoing { conn, cell: key.clone(), body: .Close { code: lo.to_u16() | (hi.to_u16() << 8), reason } })
         }
         cytra.op.WS_ATTACH => {

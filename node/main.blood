@@ -41,7 +41,7 @@ fn Node.open(move s3: S3, move listener: std.os.Fd, options: Options) -> Node ne
     let registry = Registry {}
     for i in 0..options.max_cells {
         slots.push_linear(Slot {
-            gate: std.sync.Semaphore.new(1), upload: std.sync.Semaphore.new(1), out: std.sync.Semaphore.new(1),
+            gate: std.sync.Semaphore.new(1), upload: std.sync.Semaphore.new(1), uploaded: std.sync.Semaphore.new(0), out: std.sync.Semaphore.new(1),
             body: Mutex.new(Body.new()), proof: Mutex.new(Proof {})
         })
         registry.free.push(options.max_cells - 1 - i)
@@ -67,7 +67,7 @@ fn Node.close(move n: Node) needs { std.sys.Net, std.sys.Process, std.sys.Fs, st
     let Node { options, session, s3, slots, registry, routes, lease_until, peer_key, app, assets, guest, running, timers, timer_wake, jobs, sockets, ids, peers, crons } = move n
     S3.close(move s3)
     slots.drain_with({ move s =>
-        let Slot { gate, upload, out, body, proof } = move s
+        let Slot { gate, upload, uploaded, out, body, proof } = move s
         let b = Mutex.into_inner(move body)
         b.reset()
         let Body { db, wal, .. } = move b
@@ -150,7 +150,7 @@ fn node_options() -> Options needs { std.sys.Env } {
     let internal = flag("--internal-listen", "127.0.0.1:8081")
     Options {
         id: flag("--node-id", "a"), data_dir: flag("--data-dir", ".cytra/node"), advertise: flag("--advertise", internal),
-        ttl_ms: var_ms("CYTRA_TTL_MS", 10_000), idle_ms: var_ms("CYTRA_IDLE_MS", 60_000),
+        ttl_ms: var_ms("CYTRA_TTL_MS", 10_000), idle_ms: var_ms("CYTRA_IDLE_EVICT_S", 60) * 1000,
     }
 }
 

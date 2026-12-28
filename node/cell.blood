@@ -69,6 +69,13 @@ fn Node.claim(n: Node, key: str) -> Claim needs { std.sys.Net, std.sys.Poll, std
     fail unavailable("ownership of $key is contended")
 }
 
+/// The address of the other node that owns the cell now, if there is one.
+fn Node.other_owner(n: Node, key: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+    let .Some(b) = n.s3.get("${cell_dir(key)}/own.json") catch { e => fail from_s3(e) } else { return .None }
+    let o = read_json<Owner>(b)?
+    if o.node == n.options.id { .None } else { n.live_address(o)? }
+}
+
 /// The address of an owner whose lease has not run out.
 fn Node.live_address(n: Node, o: Owner) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
     let .Some(b) = n.s3.get("nodes/${enc(o.node)}.json") catch { e => fail from_s3(e) } else { return .None }
@@ -380,41 +387,63 @@ fn capture(s: Slot, mut b: Body) needs { std.sys.Fs } fails { Fail } {
 /// Returns once transaction `upto` is durable. One thread uploads for all that wait: what
 /// commits meanwhile goes out together in the next upload.
 pub fn Node.prove(n: Node, s: Slot, key: str, upto: Point) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
-    if s.is_proven(upto)? { return }
-    s.upload.acquire(1)
-    defer s.upload.release(1)
-    if s.is_proven(upto)? { return }
-    let job = Mutex.with(s.proof, { mut p => Upload {
-        changes: std.mem.replace(mut p.pending, Changes {}),
-        own: p.own.clone(), epoch: p.epoch, wake_at: p.wake_at, hinted: p.hinted,
-    } })
-    match try n.upload(key, job) {
-        .Ok(_) => {
-            let to = job.changes.to
-            let wake = job.wake_at
-            let segments = Mutex.with(s.proof, { mut p =>
-                p.proven = to
-                p.hinted = wake
-                p.segments += 1
-                p.segments
-            })
-            if segments == n.options.snapshot_every { n.enqueue(.Snapshot(key.clone())) }
-        }
-        .Err(e) => {
-            Mutex.with(s.proof, { mut p => { p.fenced = true } })
-            fail e
+    while true {
+        match s.next_step(upto)? {
+            .Proven => return
+            // Every waiter is let go after each upload, so none queues behind an upload that it
+            // does not need.
+            .Wait => s.uploaded.acquire(1)
+            .Lead => {
+                let r = try n.prove_pending(s, key)
+                let waiting = Mutex.with(s.proof, { mut p =>
+                    let w = p.waiting
+                    if r is .Err(_) { p.fenced = true }
+                    p.uploading = false
+                    p.waiting = 0
+                    w
+                })
+                s.uploaded.release(waiting)
+                r?
+            }
         }
     }
 }
 
-struct Upload { changes: Changes, own: str, epoch: u64, wake_at: Option<i64>, hinted: Option<i64> }
-
-fn Slot.is_proven(s: Slot, upto: Point) -> bool fails { Fail } {
-    Mutex.with(s.proof, { p =>
+enum Step { Proven, Wait, Lead }
+fn Slot.next_step(s: Slot, upto: Point) -> Step fails { Fail } {
+    Mutex.with(s.proof, { mut p =>
         if p.fenced || p.epoch != upto.epoch { fail unavailable("this node lost the cell") }
-        p.proven >= upto.txid
+        if p.proven >= upto.txid {
+            .Proven
+        } else if p.uploading {
+            p.waiting += 1
+            .Wait
+        } else {
+            p.uploading = true
+            .Lead
+        }
     })
 }
+
+fn Node.prove_pending(n: Node, s: Slot, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+    // A snapshot may hold this.
+    s.upload.acquire(1)
+    defer s.upload.release(1)
+    let job = Mutex.with(s.proof, { mut p => Upload {
+        changes: std.mem.replace(mut p.pending, Changes {}),
+        own: p.own.clone(), epoch: p.epoch, wake_at: p.wake_at, hinted: p.hinted,
+    } })
+    n.upload(key, job)?
+    let segments = Mutex.with(s.proof, { mut p =>
+        p.proven = job.changes.to
+        p.hinted = job.wake_at
+        p.segments += 1
+        p.segments
+    })
+    if segments == n.options.snapshot_every { n.enqueue(.Snapshot(key.clone())) }
+}
+
+struct Upload { changes: Changes, own: str, epoch: u64, wake_at: Option<i64>, hinted: Option<i64> }
 
 pub fn hint_key(at: i64, key: str) -> str { "wake/${pad(at.to_u64(), 16)}/${enc(key)}" }
 

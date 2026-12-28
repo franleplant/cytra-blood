@@ -1,0 +1,157 @@
+/// HTTP and WebSocket clients for the checks.
+namespace bench
+
+pub struct Reply {
+    /// 0 when no answer came.
+    status: u16
+    body: str
+    headers: Vec<web.Header> = []
+}
+pub fn Reply.header(r: Reply, name: str) -> str { web.find_header(r.headers, name) ?? "" }
+
+pub fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { Bad } {
+    let at = std.sys.SocketAddr.parse("127.0.0.1:$port") catch { _ => fail bad("address") }
+    std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { e => fail bad("$e") }
+}
+
+fn wait_port(port: u16, ms: i64) -> bool needs { std.sys.Net } {
+    for _i in 0..ms / 10 {
+        match move (try connect(port)) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); return true }
+            .Err(_) => pause(10)
+        }
+    }
+    false
+}
+
+pub fn request(method: str, url: str, body: str) -> web.Request {
+    web.Request { method: method.clone(), url: url.clone(), body: std.bytes.Bytes.from_vec(std.bytes.of_str(body)) }
+}
+
+/// One request on its own connection.
+pub fn send(port: u16, q: web.Request) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let fd = connect(port) catch { e => return Reply { status: 0, body: e.why } }
+    let c = web.Conn.new(move fd)
+    c.deadline_ns = std.sys.Clock.now() + 60_000_000_000
+    let got = try {
+        c.write_request("127.0.0.1:$port", q)?
+        c.read_response(q.method == "HEAD")?
+    } catch { e => {
+        web.Conn.close(move c)
+        return Reply { status: 0, body: "$e" }
+    } }
+    web.Conn.close(move c)
+    Reply { status: got.msg.status, body: got.msg.body.to_str() ?? "(binary)", headers: got.msg.headers.clone() }
+}
+pub fn get(port: u16, url: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } { send(port, request("GET", url, "")) }
+pub fn post(port: u16, url: str, body: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } { send(port, request("POST", url, body)) }
+
+@derive(std.Eq, std.Show) pub enum Message {
+    Text(str)
+    Binary(Vec<u8>)
+    Close(u16)
+    /// The connection ended without a close frame.
+    Gone
+    /// Nothing came in time.
+    Nothing
+}
+
+pub struct Socket { fd: std.os.Fd, rx: std.bytes.Bytes }
+
+pub fn Socket.open(port: u16, url: str) -> Socket needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Bad } {
+    let c = web.Conn.new(connect(port)?)
+    c.deadline_ns = std.sys.Clock.now() + 20_000_000_000
+    let q = request("GET", url, "")
+    q.push_header("connection", "Upgrade")
+    q.push_header("upgrade", "websocket")
+    q.push_header("sec-websocket-version", "13")
+    q.push_header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+    let status = try {
+        c.write_request("127.0.0.1:$port", q)?
+        let r = c.read_response(false)?.msg
+        if r.header("sec-websocket-accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") { r.status } else { 0u16 }
+    } catch { _ => 0u16 }
+    let (fd, rx) = web.Conn.into_parts(move c)
+    if status != 101 {
+        std.sys.Net.close_quiet(move fd)
+        fail bad("no websocket at $url")
+    }
+    Socket { fd: move fd, rx }
+}
+pub fn Socket.drop(move s: Socket) needs { std.sys.Net } {
+    let Socket { fd, rx } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Socket.frame(s: Socket, opcode: u8, body: [u8]) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 14)
+    b.push_byte(128 | opcode)
+    if body.len() < 126 {
+        b.push_byte(128 | body.len().to_u8())
+    } else {
+        b.push_byte(254)
+        b.push_byte((body.len() / 256).to_u8())
+        b.push_byte((body.len() % 256).to_u8())
+    }
+    let mask: Vec<u8> = [17, 34, 51, 68]
+    for m in mask { b.push_byte(m) }
+    for i in 0..body.len() { b.push_byte(body[i] ^ mask[i % 4]) }
+    std.sys.Net.send(s.fd, b.view_of()) ?? ()
+}
+pub fn Socket.say(s: Socket, text: str) needs { std.sys.Net } { s.frame(1, std.bytes.of_str(text).view_of()) }
+pub fn Socket.binary(s: Socket, body: Vec<u8>) needs { std.sys.Net } { s.frame(2, body[..]) }
+pub fn Socket.close(s: Socket, code: u16, reason: str) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte((code / 256).to_u8())
+    b.push_byte((code % 256).to_u8())
+    b.push_str(reason)
+    s.frame(8, b.view_of())
+}
+
+fn Socket.fill(mut s: Socket, n: u64, deadline_ns: u64) -> Option<Message> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    while s.rx.len() < n {
+        if !web.wait_readable(s.fd, deadline_ns) { return .Some(.Nothing) }
+        let got = std.sys.Net.recv_upto(s.fd, mut s.rx, 65536) catch { _ => 0 }
+        if got == 0 { return .Some(.Gone) }
+    }
+    .None
+}
+
+/// The next message; pings and pongs are skipped.
+pub fn Socket.next(mut s: Socket, ms: u64) -> Message needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while true {
+        if s.fill(2, deadline) is .Some(m) { return m }
+        let op = s.rx.view_of()[0] & 15
+        let len = (s.rx.view_of()[1] & 127).to_u64()
+        let at: u64 = 2
+        if len >= 126 {
+            let size: u64 = if len == 126 { 2 } else { 8 }
+            if s.fill(2 + size, deadline) is .Some(m) { return m }
+            len = 0
+            for i in 0..size { len = len * 256 + s.rx.view_of()[2 + i].to_u64() }
+            at += size
+        }
+        if s.fill(at + len, deadline) is .Some(m) { return m }
+        let body = std.bytes.Bytes.new()
+        body.push_bytes(s.rx.view_of()[at..at + len])
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(s.rx.view_of()[at + len..s.rx.len()])
+        s.rx = rest
+        match op {
+            1 => return .Text(body.to_str() ?? "")
+            2 => {
+                let v: Vec<u8> = []
+                for b in body.view_of() { v.push(b) }
+                return .Binary(v)
+            }
+            8 => return .Close(if len >= 2 { body.view_of()[0].to_u16() * 256 + body.view_of()[1].to_u16() } else { 1005 })
+            _ => {}
+        }
+    }
+    .Nothing
+}
+/// The next text, or what came instead.
+pub fn Socket.text(mut s: Socket) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    match s.next(25_000) { .Text(t) => t.clone(), m => "($m)" }
+}

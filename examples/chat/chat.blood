@@ -49,7 +49,7 @@ fn Room.handle(mut r: Room, kind: cytra.Kind) -> std.bytes.Bytes needs { cytra.H
         .SocketClose { conn, code, reason, was_clean } => {
             let user = user_of(conn)?
             let _ = cytra.storage.sql("INSERT INTO closes(user, code, clean) VALUES (?, ?, ?)", [.Text(user.clone()), .Int(code.to_i64()), .Int(if was_clean { 1 } else { 0 })])?
-            broadcast("$user left", conn)?
+            broadcast("* $user left", conn)?
         }
         _ => {}
     }

@@ -113,6 +113,13 @@ fn Node.outer_call(n: Node, ctx: Ctx, code: u8, args: [u8]) -> std.bytes.Bytes n
         cytra.op.ASSETS => {
             let _binding = r.str(args) catch { _ => fail malformed() }
             let q = cytra.codec.get_request(mut r, args) catch { _ => fail malformed() }
+            // An absolute URL names the host, which rules can match.
+            if q.url.starts_with("http://") || q.url.starts_with("https://") {
+                let rest = q.url[(q.url.find("//") ?? 0) + 2..q.url.len()].clone()
+                let slash = rest.find("/") ?? rest.len()
+                q.headers.push(cytra.Header { name: "host", value: rest[0..slash].clone() })
+                q.url = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+            }
             cytra.reply(n.asset(q, false)? ?? cytra.Response.not_found())
         }
         cytra.op.QUEUE_SEND => n.queue_send(ctx, args)?
