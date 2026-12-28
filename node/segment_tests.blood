@@ -1,0 +1,28 @@
+namespace cytra_node
+
+fn page(fill: u8) -> Vec<u8> { Vec.filled(PAGE, fill) }
+
+test "segments apply in order, the newest page wins" {
+    let a = Changes { from: 1, to: 2, pages: 3 }
+    a.changed.insert(1, page(7))
+    a.changed.insert(3, page(8))
+    let b = Changes { from: 3, to: 5, pages: 2 }
+    b.changed.insert(1, std.rand.stream_bytes(9, PAGE))
+    let all = Changes {}
+    apply_segment(encode_segment(a).view_of(), mut all)?
+    apply_segment(encode_segment(b).view_of(), mut all)?
+    assert all.from == 1 && all.to == 5 && all.pages == 2
+    assert all.changed.get(1)? == std.rand.stream_bytes(9, PAGE)
+    assert all.changed.get(3)? == page(8)
+}
+
+test "a damaged segment and a gap are refused" {
+    let a = Changes { from: 1, to: 1, pages: 1 }
+    a.changed.insert(1, page(7))
+    let raw = encode_segment(a).view_of().to_vec()
+    raw[40] = raw[40] ^ 1
+    let into = Changes {}
+    assert (try apply_segment(raw.view_of(), mut into)) is .Err(_)
+    let ok = Changes { from: 1, to: 1, pages: 1 }
+    assert (try apply_segment(encode_segment(Changes { from: 3, to: 3, pages: 1 }).view_of(), mut ok)) is .Err(_)
+}

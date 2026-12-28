@@ -1,0 +1,169 @@
+/// A node: its cells, its lease, the application process and the listeners. Every thread of the
+/// process reads one shared `Node`; what changes sits behind the locks below.
+namespace cytra_node
+
+pub struct Options {
+    id: str
+    data_dir: str
+    /// Where peers reach this node's internal listener.
+    advertise: str
+    ttl_ms: i64 = 10_000
+    guard_ms: i64 = 1_000
+    idle_ms: i64 = 60_000
+    max_cells: u64 = 4096
+    event_timeout_ms: i64 = 30_000
+    /// A cell writes a snapshot of itself after this many segments.
+    snapshot_every: u64 = 256
+}
+
+/// Why a request failed, as an HTTP status and a message.
+@derive(std.Show) pub struct Fail { status: u16, message: str, kind: cytra.ErrorKind = cytra.ErrorKind.Other }
+pub fn unavailable(message: str) -> Fail { Fail { status: 503, message: message.clone() } }
+pub fn failed(message: str) -> Fail { Fail { status: 500, message: message.clone() } }
+pub fn from_s3(e: S3Error) -> Fail { unavailable("storage: $e") }
+
+/// A place for one resident cell.
+pub struct Slot {
+    /// Held for a whole event, so a cell runs one event at a time.
+    gate: std.sync.Semaphore
+    /// Held by the thread that uploads the cell's pending changes.
+    upload: std.sync.Semaphore
+    body: Mutex<Body>
+    proof: Mutex<Proof>
+}
+
+/// The database of a resident cell. Touched only under the gate, or by a re-entrant event while
+/// the outer one waits for it.
+pub struct Body {
+    key: str = ""
+    /// The open database, or empty: Blood can change a vector element in place, but not an
+    /// option's value.
+    db: Vec<bsqlite.Database>
+    path: str = ""
+    wal: Vec<std.os.Fd>
+    wal_at: u64 = 0
+    /// Identifies this residency to the application process.
+    activation: u64 = 0
+    epoch: u64 = 0
+    /// The last transaction captured from the WAL.
+    txid: u64 = 0
+    in_txn: bool = false
+    wake_at: Option<i64> = .None
+    used_ms: i64 = 0
+    /// Messages for WebSocket clients, held until the event commits.
+    sends: Vec<Outgoing> = []
+}
+
+pub fn Body.new() -> Body { Body { db: Vec.new_linear<bsqlite.Database>(), wal: Vec.new_linear<std.os.Fd>() } }
+
+/// What the cell still has to make durable, and what it has.
+pub struct Proof {
+    pending: Changes = Changes {}
+    /// The version of `own.json` under which this node may write.
+    own: str = ""
+    epoch: u64 = 0
+    proven: u64 = 0
+    segments: u64 = 0
+    /// Ownership was lost or could not be proven: nothing more is acknowledged.
+    fenced: bool = false
+    /// The cell's wake hint: what it should be, and what the bucket holds.
+    wake_at: Option<i64> = .None
+    hinted: Option<i64> = .None
+    sends: Vec<Outgoing> = []
+}
+
+/// A message for a WebSocket held by some node.
+pub struct Outgoing { conn: str, body: OutBody }
+pub enum OutBody { Message(cytra.Message), Close { code: u16, reason: str } }
+
+/// Which cells are resident, and where.
+pub struct Registry {
+    slots: Map<str, u64> = Map.new()
+    free: Vec<u64> = []
+    pins: Vec<u32> = []
+    /// Cells this node still owns whose database file is on disk, complete.
+    parked: Map<str, Parked> = Map.new()
+}
+pub struct Parked { own: str, epoch: u64, txid: u64, segments: u64, hinted: Option<i64> }
+
+pub struct Node {
+    options: Options
+    /// Changes with every start, so a restarted node does not inherit its own old leases.
+    session: str
+    s3: S3
+    slots: Vec<Slot>
+    registry: Mutex<Registry>
+    /// The peers that own cells this node was asked for.
+    routes: Mutex<Map<str, str>>
+    /// This node may serve until then (Unix milliseconds).
+    lease_until: Atomic<i64>
+    peer_key: str
+    app: Mutex<App>
+    guest: Mutex<Guest>
+    running: Mutex<Map<u64, i64>>
+    timers: Mutex<std.BTreeMap<str, ()>>
+    timer_wake: std.sync.Semaphore
+    jobs: std.sync.Channel<Job>
+    sockets: Mutex<Map<str, Shared<ClientSocket>>>
+    ids: Atomic<u64>
+    stopping: Atomic<bool>
+    peers: Mutex<Vec<PeerConn>>
+}
+
+/// The current deployment.
+pub struct App { deployment: Deployment, assets: Map<str, u64> }
+
+pub enum Job {
+    /// Run the due work of a cell.
+    Wake(str)
+    Deliver(Outgoing)
+    Snapshot(str)
+    Cron { cron: str, at_ms: i64 }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+pub fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+pub fn pause(ms: i64) {
+    let never = std.sync.Semaphore.new(0)
+    let _ = never.acquire_timeout(1, std.time.Duration { ns: ms * 1_000_000 })
+}
+
+/// Keeps letters, digits, `_`, `.` and `-`; the rest becomes `=XX`.
+pub fn enc(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("=")
+            web.push_hex(mut out, c)
+        }
+    }
+    out
+}
+pub fn dec(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '=' && i + 2 < s.len() {
+            let hi = std.enc.hex_nibble(s.byte(i + 1)) ?? 0
+            let lo = std.enc.hex_nibble(s.byte(i + 2)) ?? 0
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Placeholders until the modules that define them are in place.
+pub linear struct ClientSocket { fd: std.os.Fd }
+pub linear struct PeerConn { addr: str, conn: web.Conn }
+pub linear struct Guest { idle: Vec<cytra.Link> }
+pub fn Node.deliver(n: Node, o: Outgoing) {}
+pub fn Node.enqueue(n: Node, j: Job) {}
+pub fn Node.arm(n: Node, key: str, at: i64) {}
+fn read_wake(mut b: Body) -> Option<i64> fails { Fail } { .None }

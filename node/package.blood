@@ -1,0 +1,11 @@
+Package {
+    name: "cytra_node"
+    version: "0.1.0"
+    entry: "cytra_node.main"
+    deps: [
+        Dep { name: "web", caps: [.Net] }
+        Dep { name: "cytra", caps: [.Clock, .Env, .Net, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "lz4", source: .Blood, caps: [] }
+    ]
+}

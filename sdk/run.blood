@@ -8,8 +8,9 @@ pub trait State { fn close(move s: Self) }
 pub linear struct Lane<A> { app: Shared<A>, link: Link }
 
 /// Serves the node until it goes away. The node starts the program with the path of a Unix socket
-/// as its argument and opens one lane per event it runs at the same time. `spawn` starts the
-/// thread of a lane, which calls `run`: only the program can name its own thread function.
+/// as its argument. The first connection carries control bytes: for each one the program connects
+/// once more, and that connection is a lane. `spawn` starts the thread of a lane, which calls
+/// `run`: only the program can name its own thread function.
 pub fn serve<A: ?Discard + State + std.Portable + std.Shareable>(
     move app: A,
     spawn: (move Lane<A>, std.sys.Thread.Options) -> Result<std.sys.Thread<()>, std.sys.Thread.SpawnError<Lane<A>>> from { spawn },
@@ -17,12 +18,15 @@ pub fn serve<A: ?Discard + State + std.Portable + std.Shareable>(
     let shared = Shared.new(move app)
     defer release(move shared)
     let path = std.sys.Env.arg(0) ?? ""
-    let l = std.sys.Unix.listen(path, 1024)?
-    defer std.sys.Net.close_quiet(move l)
+    let control = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move control)
     let threads = Vec.new_linear<std.sys.Thread<()>>()
     defer join_all(move threads)
+    let asked = std.bytes.Bytes.new()
     while true {
-        let fd = std.sys.Unix.accept(l)?
+        asked.clear()
+        if std.sys.Net.recv_upto(control, mut asked, 1)? == 0 { return }
+        let fd = std.sys.Unix.connect(path)?
         match move spawn(Lane<A> { app: shared.share(), link: Link.new(move fd) }, std.sys.Thread.Options { stack_bytes: .Some(4_194_304) }) {
             .Ok(t) => threads.push_linear(move t)
             .Err(e) => {
@@ -143,4 +147,18 @@ fn join_all(move threads: Vec<std.sys.Thread<()>>) {
 
 fn release<A: ?Discard + State + std.Portable + std.Shareable>(move s: Shared<A>) {
     Shared.release_with(move s, { move a => State.close<A>(move a) })
+}
+
+/// The node's side of a lane.
+pub fn Link.write(l: Link, code: u8, body: [u8]) needs { std.sys.Net } fails { Error } {
+    Mutex.with(l.io, { mut io =>
+        push_frame(mut io.tx, code, body)
+        io.flush(l.fd)?
+    })
+}
+pub fn Link.read(l: Link) -> (u8, std.bytes.Bytes) needs { std.sys.Net } fails { Error } {
+    Mutex.with(l.io, { mut io =>
+        let code = io.receive(l.fd)?
+        (code, owned(io.body()))
+    })
 }

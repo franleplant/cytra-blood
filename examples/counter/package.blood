@@ -3,6 +3,6 @@ Package {
     version: "0.1.0"
     entry: "counter.main"
     deps: [
-        Dep { name: "cytra" }
+        Dep { name: "cytra", caps: [.Clock, .Env, .Net, .Scheduler] }
     ]
 }

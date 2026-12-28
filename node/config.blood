@@ -1,0 +1,50 @@
+/// The application config, `cytra.json`.
+namespace cytra_node
+
+@derive(std.Json) pub struct KvBinding { binding: str, id: str }
+@derive(std.Json) pub struct R2Binding { binding: str, bucket_name: str }
+@derive(std.Json) pub struct D1Binding { binding: str, database_name: str, database_id: Option<str> = .None, migrations_dir: str = "migrations" }
+@derive(std.Json) pub struct Producer { binding: str, queue: str, delivery_delay: u64 = 0 }
+@derive(std.Json) pub struct Consumer {
+    queue: str
+    max_batch_size: u64 = 10
+    /// Seconds a partial batch waits for more messages.
+    max_batch_timeout: u64 = 5
+    max_retries: u64 = 3
+    dead_letter_queue: str = ""
+    retry_delay: u64 = 0
+    max_concurrency: u64 = 10
+}
+@derive(std.Json) pub struct Queues { producers: Vec<Producer> = [], consumers: Vec<Consumer> = [] }
+@derive(std.Json) pub struct WorkflowBinding { binding: str, name: str, class_name: str }
+@derive(std.Json) pub struct Triggers { crons: Vec<str> = [] }
+@derive(std.Json) pub struct Assets {
+    directory: str
+    binding: str = ""
+    not_found_handling: str = "none"
+    html_handling: str = "auto-trailing-slash"
+    run_worker_first: bool = false
+}
+
+@derive(std.Json) pub struct Config {
+    name: str = "app"
+    /// The program, relative to the config file.
+    main: str = ""
+    build: str = ""
+    vars: Map<str, str> = Map.new()
+    kv_namespaces: Vec<KvBinding> = []
+    r2_buckets: Vec<R2Binding> = []
+    d1_databases: Vec<D1Binding> = []
+    assets: Option<Assets> = .None
+    triggers: Triggers = Triggers {}
+    queues: Queues = Queues {}
+    workflows: Vec<WorkflowBinding> = []
+}
+
+/// One file of the deployment's assets.
+@derive(std.Json) pub struct Asset { path: str, digest: str, size: u64, content_type: str }
+
+/// `deploy/current.json`.
+@derive(std.Json) pub struct Deployment { version: str, program: str, config: Config, assets: Vec<Asset> = [] }
+
+pub fn parse_config(text: str) -> Config fails { std.json.Bad } { std.json.decode<Config>(text)? }

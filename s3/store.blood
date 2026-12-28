@@ -34,22 +34,9 @@ fn file_name(key: str) -> str {
             out.push(key[i..i + 1])
         } else {
             out.push("%")
-            push_hex(mut out, c)
+            web.push_hex(mut out, c)
         }
     }
-    out
-}
-
-fn push_hex(mut out: str, b: u8) {
-    let two = std.bytes.Bytes.with_capacity(2)
-    two.push_byte(std.enc.hex_digit_lower(b.to_u64() / 16))
-    two.push_byte(std.enc.hex_digit_lower(b.to_u64() % 16))
-    out.push(two.to_str() ?? "00")
-}
-
-pub fn hex(bytes: [u8]) -> str {
-    let out = ""
-    for b in bytes { push_hex(mut out, b) }
     out
 }
 
@@ -57,7 +44,7 @@ pub fn hex(bytes: [u8]) -> str {
 /// stored in the file, so nothing depends on decoding the name.
 fn path(s: Store, bucket: str, key: str) -> str {
     let name = file_name(key)
-    if name.len() > 200 { name = "h${hex(std.crypto.sha256(key))}" }
+    if name.len() > 200 { name = "h${web.hex(std.crypto.sha256(key))}" }
     "${s.root}/$bucket/$name"
 }
 
@@ -146,7 +133,7 @@ fn decode_file(raw: [u8]) -> (str, Object) fails { Error } {
     (key, Object { meta, body })
 }
 
-fn etag_of(body: [u8]) -> str { "\"${hex(std.crypto.md5(body))}\"" }
+fn etag_of(body: [u8]) -> str { "\"${web.hex(std.crypto.md5(body))}\"" }
 
 /// The object's metadata, or why there is none.
 pub fn Store.head(s: Store, bucket: str, key: str) -> Meta fails { Error } {

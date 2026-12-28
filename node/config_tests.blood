@@ -1,0 +1,10 @@
+namespace cytra_node
+
+test "a config fills in its defaults" {
+    let c = parse_config("{\"name\":\"a\",\"main\":\"m\",\"vars\":{\"A\":\"b\"},\"queues\":{\"consumers\":[{\"queue\":\"q\",\"max_retries\":2}]}}")?
+    assert c.name == "a"
+    assert (c.vars.get_cloned("A") ?? "") == "b"
+    assert c.queues.consumers[0].max_retries == 2
+    assert c.queues.consumers[0].max_batch_size == 10
+    assert c.assets is .None
+}

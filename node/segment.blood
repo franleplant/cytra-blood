@@ -1,0 +1,79 @@
+/// The unit of replication: the database pages that a run of transactions changed. A cell's
+/// history is a chain of segments; a snapshot is a segment that holds every page.
+///
+/// Layout (little-endian): "CBS1", from u64, to u64, pages u32 (the database's size after `to`),
+/// count u32, then per page: number u32, length u32, bytes (LZ4, or raw when the length is
+/// `PAGE`), and the first 16 bytes of the SHA-256 of everything before.
+namespace cytra_node
+
+pub const PAGE: u64 = 4096
+const SEGMENT_MAGIC: u32 = 827_540_035
+
+@derive(std.Show) pub struct Corrupt { why: str }
+
+/// Pages changed by the transactions `from..=to`, the newest version of each.
+pub struct Changes {
+    from: u64 = 0
+    to: u64 = 0
+    pages: u64 = 0
+    changed: Map<u64, Vec<u8>> = Map.new()
+}
+
+pub fn encode_segment(c: Changes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64 + c.changed.len() * 1024)
+    out.push_u32_le(SEGMENT_MAGIC)
+    out.push_u64_le(c.from)
+    out.push_u64_le(c.to)
+    out.push_u32_le(c.pages.to_u32())
+    out.push_u32_le(c.changed.len().to_u32())
+    let scratch = lz4.CompressScratch.new()
+    let room: Vec<u8> = Vec.filled(lz4.compress_bound(PAGE), 0)
+    c.changed.for_each { number, page =>
+        out.push_u32_le(number.to_u32())
+        let n = lz4.compress_block_slice(page.view_of(), mut room.items.slice_mut(0, room.len()), mut scratch) ?? PAGE
+        if n < PAGE {
+            out.push_u32_le(n.to_u32())
+            out.push_bytes(room.view_of()[0..n])
+        } else {
+            out.push_u32_le(PAGE.to_u32())
+            out.push_bytes(page.view_of())
+        }
+    }
+    let sum = std.crypto.sha256(out.view_of())
+    out.push_bytes(sum[0..16])
+    out
+}
+
+/// Adds a segment's pages to `into`, replacing older versions of the same pages.
+pub fn apply_segment(b: [u8], mut into: Changes) fails { Corrupt } {
+    if b.len() < 44 { fail Corrupt { why: "short segment" } }
+    let body = b[0..b.len() - 16]
+    let sum = std.crypto.sha256(body)
+    if !std.slice.eq(sum[0..16], b[b.len() - 16..b.len()]) { fail Corrupt { why: "segment checksum" } }
+    try {
+        let r = cytra.wire.Reader {}
+        if r.u32(body)? != SEGMENT_MAGIC.to_u64() { fail Corrupt { why: "segment magic" } }
+        let from = r.u64(body)?
+        let to = r.u64(body)?
+        if into.to != 0 && from > into.to + 1 { fail Corrupt { why: "gap: have ${into.to}, next segment starts at $from" } }
+        if into.to == 0 { into.from = from }
+        into.to = to
+        into.pages = r.u32(body)?
+        for _i in 0..r.u32(body)? {
+            let number = r.u32(body)?
+            let data = r.span(body)?
+            let page: Vec<u8> = if data.len() == PAGE {
+                data.to_vec()
+            } else {
+                let full: Vec<u8> = Vec.filled(PAGE, 0)
+                let n = lz4.decompress_block_slice(data, mut full.items.slice_mut(0, PAGE)) catch { _ => fail Corrupt { why: "page data" } }
+                if n != PAGE { fail Corrupt { why: "page length" } }
+                full
+            }
+            into.changed.insert(number, page)
+        }
+    } catch {
+        cytra.wire.Malformed { .. } => fail Corrupt { why: "truncated segment" }
+        Corrupt { why } => fail Corrupt { why }
+    }
+}

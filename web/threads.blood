@@ -41,3 +41,17 @@ pub fn query_of(url: str, name: str) -> Option<str> {
     }
     .None
 }
+
+pub fn push_hex(mut out: str, b: u8) {
+    let two = std.bytes.Bytes.with_capacity(2)
+    two.push_byte(std.enc.hex_digit_lower(b.to_u64() / 16))
+    two.push_byte(std.enc.hex_digit_lower(b.to_u64() % 16))
+    out.push(two.to_str() ?? "00")
+}
+
+/// Lowercase hexadecimal.
+pub fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { push_hex(mut out, b) }
+    out
+}
