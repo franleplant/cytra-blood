@@ -88,6 +88,7 @@ fn three_nodes(mut f: Fleet, ms: u64) needs { std.sys.Net, std.sys.Process, std.
     pause(3000)
     let _ = run(Plan { ports: all.clone(), url: "/counter/m{k}/inc", clients: 16, keys: 64, each: 40 })
     line("3 nodes: write one actor, 1 client", run(Plan { ports: all.clone(), url: "/counter/m0/inc", clients: 1, ms }))
+    line("3 nodes: write one actor every 100 ms", run(Plan { ports: all.clone(), url: "/counter/m1/inc", clients: 1, gap_ms: 100, ms }))
     line("3 nodes: write 64 actors, 64 clients", run(Plan { ports: all, url: "/counter/m{k}/inc", clients: 64, keys: 64, ms }))
 }
 

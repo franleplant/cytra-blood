@@ -144,15 +144,32 @@ pub fn failover(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Proces
     f.start(2)?
 
     // A paused owner wakes up after its lease has passed to the other node.
+    // Reads only: a paused owner must not answer from its old copy when it wakes.
+    for k in 0..8 { let _ = post(a, "/counter/ro$k/inc", "") }
+    let stopped = try f.signal(1, "STOP")
+    pause(4500)
+    for k in 0..8 { let _ = post(b, "/counter/ro$k/inc", "") }
+    let resumed = try f.signal(1, "CONT")
+    r.ok("node 1 was paused", stopped.is_ok() && resumed.is_ok(), "kill failed")
+    let stale: u64 = 0
+    for _i in 0..40 {
+        for k in 0..8 {
+            let v = std.json.decode<CounterState>(get(a, "/counter/ro$k").body) ?? CounterState { value: 2 }
+            if v.value != 2 { stale += 1 }
+        }
+        pause(5)
+    }
+    r.num("an owner paused past its lease answers no old reads", stale.to_i64(), 0)
+    if !wait_port(a, 500) { f.kill(1); f.start(1)? }
+
     let seen: Vec<i64> = []
     for k in 0..8 { seen.push(std.num.max(value(a, "c$k"), 0)) }
     let l2 = Load.start(Plan { ports: both.clone(), url: "/counter/c{k}/inc", clients: 16, keys: 8, ms: 12_000 })
     pause(1500)
-    let stopped = try f.signal(1, "STOP")
+    let _ = try f.signal(1, "STOP")
     pause(5500)
-    let resumed = try f.signal(1, "CONT")
+    let _ = try f.signal(1, "CONT")
     let second = Load.finish(move l2)
-    r.ok("node 1 was paused", stopped.is_ok() && resumed.is_ok(), "kill failed")
     // A node may choose to exit when it finds its lease gone; a supervisor starts it again.
     if !wait_port(a, 500) { f.kill(1); f.start(1)? }
     for k in 0..8 { second.acked[k] += seen[k].to_u64() }

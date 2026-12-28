@@ -212,7 +212,12 @@ fn Node.activate(n: Node, s: Slot, mut b: Body) -> Option<str> needs { std.sys.N
     // A hint is written before the segment that needs it, so the one for this alarm exists.
     proof.wake_at = b.alarm.at
     proof.hinted = b.alarm.at
-    Mutex.with(s.proof, { mut p => std.mem.swap(mut p, mut proof) })
+    Mutex.with(s.proof, { mut p =>
+        // An upload of the previous residency may still run, with threads that wait for it.
+        proof.uploading = p.uploading
+        proof.waiting = p.waiting
+        std.mem.swap(mut p, mut proof)
+    })
     if fresh { capture(s, mut b)? }
     if b.alarm.at is .Some(at) { n.arm(key, at) }
     .None
@@ -397,7 +402,7 @@ pub fn Node.prove(n: Node, s: Slot, key: str, upto: Point) needs { std.sys.Net, 
                 let r = try n.prove_pending(s, key)
                 let waiting = Mutex.with(s.proof, { mut p =>
                     let w = p.waiting
-                    if r is .Err(_) { p.fenced = true }
+                    if r is .Err(_) && p.epoch == upto.epoch { p.fenced = true }
                     p.uploading = false
                     p.waiting = 0
                     w
@@ -407,6 +412,11 @@ pub fn Node.prove(n: Node, s: Slot, key: str, upto: Point) needs { std.sys.Net, 
             }
         }
     }
+}
+
+/// Fails if the residency that ran this transaction is over.
+fn Slot.check(s: Slot, upto: Point) fails { Fail } {
+    Mutex.with(s.proof, { p => if p.fenced || p.epoch != upto.epoch { fail unavailable("this node lost the cell") } })
 }
 
 enum Step { Proven, Wait, Lead }
@@ -435,6 +445,7 @@ fn Node.prove_pending(n: Node, s: Slot, key: str) needs { std.sys.Net, std.sys.P
     } })
     n.upload(key, job)?
     let segments = Mutex.with(s.proof, { mut p =>
+        if p.epoch != job.epoch { fail unavailable("this node lost the cell") }
         p.proven = job.changes.to
         p.hinted = job.wake_at
         p.segments += 1

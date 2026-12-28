@@ -13,6 +13,8 @@ pub struct Plan {
     /// Runs this long, or until each client has sent `each` requests.
     ms: u64 = 0
     each: u64 = 0
+    /// Each client pauses this long after an answer.
+    gap_ms: i64 = 0
 }
 
 pub struct Outcome {
@@ -74,6 +76,7 @@ fn client(move j: Job) -> Outcome needs { std.sys.Net, std.sys.Clock, std.sys.Po
             out.refused += 1
         }
         if status == 0 { hang_up(mut conn) }
+        if p.gap_ms > 0 { pause(p.gap_ms) }
     }
     hang_up(mut conn)
     conn.drain_with({ move c => web.Conn.close(move c) })

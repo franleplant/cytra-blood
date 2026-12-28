@@ -23,18 +23,72 @@ fn worker_main(move w: Worker) needs { std.sys.Net, std.sys.Process, std.sys.Fs,
     Node.release(move node)
 }
 
-/// Writes this node's lease. It may serve cells for `ttl_ms` from before the write.
-fn Node.renew_lease(n: Node) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+/// Writes this node's lease over the version `etag`. It may serve cells for `ttl_ms` from before
+/// the write. False if the record is not that version any more.
+fn Node.write_lease(n: Node, cond: PutIf) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
     let until = now_ms() + n.options.ttl_ms
     let l = Lease { session: n.session.clone(), advertise: n.options.advertise.clone(), expires_ms: until }
-    let _ = n.s3.put("nodes/${enc(n.options.id)}.json", json_body(l), .Always) catch { e => fail from_s3(e) }
-    n.lease_until.store(until, .Release)
+    match try n.s3.put(lease_path(n.options.id), json_body(l), cond) {
+        .Ok(etag) => {
+            // After a gap another node may own what is resident here, and answers read from it
+            // would be old.
+            if now_ms() >= n.lease_until.load(.Acquire) { n.fence_all() }
+            Mutex.with(n.lease_etag, { mut e => { e = etag.clone() } })
+            n.lease_until.store(until, .Release)
+            true
+        }
+        .Err(e) => if e is .Precondition { false } else { fail from_s3(e) }
+    }
+}
+
+fn lease_path(id: str) -> str { "nodes/${enc(id)}.json" }
+
+/// No cell that is resident now answers again before its ownership was read anew.
+fn Node.fence_all(n: Node) {
+    let _ = n.term.fetch_add(1, .AcqRel)
+    for i in 0..n.slots.len() { n.slots[i].fence() }
+}
+
+/// The first lease. An earlier run of this node may still answer until its own lease ends.
+fn Node.take_lease(n: Node) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Fail } {
+    let told = false
+    while true {
+        let cond: PutIf = .Absent
+        if (n.s3.get(lease_path(n.options.id)) catch { e => fail from_s3(e) }) is .Some(b) {
+            let l = read_json<Lease>(b)?
+            let left = l.expires_ms + n.options.guard_ms - now_ms()
+            if l.session != n.session && left > 0 {
+                if !told { log("node ${n.options.id} had a lease until $left ms from now: waiting for its end"); told = true }
+                pause(std.num.min(left, 500))
+                continue
+            }
+            cond = .Match(b.etag.clone())
+        }
+        if n.write_lease(cond)? { return }
+    }
+}
+
+/// False when another process took this node's name.
+fn Node.renew_lease(n: Node) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+    if n.write_lease(.Match(Mutex.with(n.lease_etag, { e => e.clone() })))? { return true }
+    // An answer that got lost leaves a record of ours under a version we do not know.
+    let .Some(b) = n.s3.get(lease_path(n.options.id)) catch { e => fail from_s3(e) } else { return n.write_lease(.Absent)? }
+    if read_json<Lease>(b)?.session != n.session { return false }
+    n.write_lease(.Match(b.etag))?
 }
 
 fn lease_loop(n: Node) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
     while true {
         pause(n.options.ttl_ms / 3)
-        if (try n.renew_lease()) is .Err(e) { log("lease: ${e.message}") }
+        match try n.renew_lease() {
+            .Ok(ours) => if !ours {
+                n.lease_until.store(0, .Release)
+                n.fence_all()
+                log("another process runs as node ${n.options.id}: this one serves nothing any more")
+                return
+            }
+            .Err(e) => log("lease: ${e.message}")
+        }
     }
 }
 

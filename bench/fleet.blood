@@ -143,7 +143,7 @@ pub fn Fleet.start(mut f: Fleet, n: u16) needs { std.sys.Process, std.sys.Env, s
     f.spawn(n, program, [
         "node", "--node-id", "n$n", "--data-dir", "$dir/n$n", "--listen", "127.0.0.1:$port", "--internal-listen", "127.0.0.1:$internal"
     ])?
-    if !wait_port(port, 20_000) { fail bad("node $n does not listen") }
+    if !wait_port(port, 30_000) { fail bad("node $n does not listen") }
 }
 
 /// `kill -9`, for node `n`.

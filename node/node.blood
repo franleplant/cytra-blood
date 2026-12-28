@@ -117,6 +117,10 @@ pub struct Node {
     routes: Mutex<Map<str, str>>
     /// This node may serve until then (Unix milliseconds).
     lease_until: Atomic<i64>
+    /// The version of this node's lease record.
+    lease_etag: Mutex<str>
+    /// Counts the times that the lease ran out.
+    term: Atomic<u64>
     peer_key: str
     app: Mutex<App>
     /// Bodies of assets by digest, and their total size.

@@ -68,8 +68,10 @@ pub fn Node.place(n: Node, key: str, code: u8, body: [u8], chain: Vec<str>) -> P
         .Remote(a) => .Remote(a)
         .Ran { answer, upto } => {
             n.settle(i, key, upto)?
-            // An answer must not leave after another node may have taken the cell.
+            // An answer must not leave after another node may have taken the cell. A lease that
+            // ran out and was renewed since has fenced the cell.
             n.check_lease()?
+            n.slots[i].check(upto)?
             .Done(answer)
         }
     }
@@ -188,6 +190,16 @@ fn Node.run_gated(n: Node, i: u64, key: str, code: u8, body: [u8], chain: Vec<st
 }
 
 fn Node.make_resident(n: Node, s: Slot, key: str) -> Option<str> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let term = n.term.load(.Acquire)
+    let remote = n.activate_in(s, key)?
+    if n.term.load(.Acquire) != term {
+        s.fence()
+        fail unavailable("the lease of this node ran out")
+    }
+    remote
+}
+
+fn Node.activate_in(n: Node, s: Slot, key: str) -> Option<str> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
     Mutex.with(s.body, { mut b =>
         b.reset()
         b.key = key.clone()

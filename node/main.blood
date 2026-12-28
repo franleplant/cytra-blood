@@ -51,7 +51,7 @@ fn Node.open(move s3: S3, move listener: std.os.Fd, options: Options) -> Node ne
     }
     Node {
         session: random_id(), s3: move s3, slots: move slots, registry: Mutex.new(registry), routes: Mutex.new(Map.new()),
-        lease_until: Atomic.new(0i64), peer_key: key, app: Mutex.new(App {}), assets: Mutex.new(AssetCache {}),
+        lease_until: Atomic.new(0i64), lease_etag: Mutex.new(""), term: Atomic.new(0u64), peer_key: key, app: Mutex.new(App {}), assets: Mutex.new(AssetCache {}),
         guest: Mutex.new(Guest.new(move listener, app_socket(options))), running: Mutex.new(Map.new()), timers: Mutex.new(std.BTreeMap.new()),
         timer_wake: std.sync.Semaphore.new(0), jobs: std.sync.Channel.unbounded<Job>(), sockets: Mutex.new(Sockets.new()),
         ids: Atomic.new(1u64), peers: Mutex.new(Vec.new_linear<PeerConn>()), crons: Mutex.new(now_ms() / 60_000), options: options.clone()
@@ -64,7 +64,7 @@ fn app_socket(o: Options) -> str { "${o.data_dir}/app.sock" }
 pub fn Node.release(move s: Shared<Node>) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } { Shared.release_with(move s, { move n => Node.close(move n) }) }
 
 fn Node.close(move n: Node) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
-    let Node { options, session, s3, slots, registry, routes, lease_until, peer_key, app, assets, guest, running, timers, timer_wake, jobs, sockets, ids, peers, crons } = move n
+    let Node { options, session, s3, slots, registry, routes, lease_until, lease_etag, term, peer_key, app, assets, guest, running, timers, timer_wake, jobs, sockets, ids, peers, crons } = move n
     S3.close(move s3)
     slots.drain_with({ move s =>
         let Slot { gate, upload, uploaded, out, body, proof } = move s
@@ -76,6 +76,7 @@ fn Node.close(move n: Node) needs { std.sys.Net, std.sys.Process, std.sys.Fs, st
         let _ = Mutex.into_inner(move proof)
     })
     let _ = Mutex.into_inner(move registry)
+    let _ = Mutex.into_inner(move lease_etag)
     let _ = Mutex.into_inner(move routes)
     let _ = Mutex.into_inner(move app)
     let _ = Mutex.into_inner(move assets)
@@ -155,7 +156,7 @@ fn node_options() -> Options needs { std.sys.Env } {
 }
 
 fn Node.get_ready(n: Node) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
-    n.renew_lease()?
+    n.take_lease()?
     n.load_deployment()?
 }
 
