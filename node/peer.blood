@@ -46,8 +46,8 @@ fn Node.ask(n: Node, addr: str, path: str, move body: std.bytes.Bytes, limit_ms:
             .None => break
         }
     }
-    let where = resolve(addr) catch { _ => return .Refused }
-    let fd = std.sys.Net.connect(where, .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch { _ => return .Refused }
+    let where = resolve(addr, 80) catch { _ => return .Refused }
+    let fd = std.sys.Net.connect(where[0], .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch { _ => return .Refused }
     n.ask_on(web.Conn.new(move fd), addr, q, limit_ms)
 }
 

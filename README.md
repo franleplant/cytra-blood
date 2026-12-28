@@ -37,6 +37,23 @@ Start a second node with another `--node-id`, data directory and ports, kill the
 `kill -9`, and go on counting. The new owner waits out the lease of the dead one:
 `CYTRA_TTL_MS`, 10 seconds by default.
 
+### On a real bucket
+
+```sh
+export CYTRA_BUCKET=s3://my-bucket CYTRA_REGION=eu-west-1
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...   # and AWS_SESSION_TOKEN, if you have one
+```
+
+Without `CYTRA_ENDPOINT` the bucket is at Amazon S3 in that region. For another provider set it to
+`https://host[:port]`; the bucket goes in the path. The provider must support conditional writes
+(`If-Match` and `If-None-Match`). Certificates are checked against the system's authorities, or
+against those in the PEM file that `SSL_CERT_FILE` names. The same goes for what actors fetch.
+
+Two warnings. TLS comes from Blood's own `pkg/tls`, which its authors call early and unaudited. And
+only the connection to the bucket and outbound fetches use it: the public port and the traffic
+between nodes are plain HTTP, so put the first behind a proxy and keep the second on a private
+network.
+
 ## Writing actors
 
 An application is an ordinary Blood program. It gets events and answers them; the SDK
@@ -89,6 +106,7 @@ They have the routes of the examples of the same name in the Rust version.
 ```sh
 for p in queues_workflows assets_d1 chat bench; do blood build $p.main --release -o bin/$p; done
 bin/bench check
+bin/bench check tls    # https, with good and bad certificates; needs the openssl program
 ```
 
 This starts fleets of one to three nodes and tests them from outside, with `kill -9` and paused
@@ -98,10 +116,10 @@ nodes under load. The same checks run on the Rust version; see [the comparison](
 
 Compared with the Rust version:
 
-- **TLS.** The bucket's endpoint and outbound fetches are plain `http://`. To use a real S3 bucket,
-  put a proxy that speaks TLS in front of it.
 - **Acknowledgement from other nodes' disks** (the "fleet proof"). Here every write waits for the
   bucket.
+- TLS 1.2: `https://` works only with servers that speak TLS 1.3, as Amazon S3 does.
+- Retrying when the bucket answers "slow down": the request that needed it fails.
 - Streamed request and response bodies: bodies are buffered, up to 64 MiB.
 - WebSocket connections that an actor opens itself.
 - Restoring a large actor page by page: here an actor is downloaded whole before its first event.

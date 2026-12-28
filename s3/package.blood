@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     entry: "local_s3.main"
     deps: [
-        Dep { name: "web", caps: [.Clock, .Net] }
+        Dep { name: "web", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

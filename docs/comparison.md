@@ -19,6 +19,7 @@ the load generator.
 | `chat`: WebSockets on three nodes, hibernation, lost nodes | 21 | 21 | 21 |
 | `queues`: batches, delays, retries, dead letters, concurrency, crashes | 23 | 23 | 23 |
 | `workflows`: steps, sleeps, retries, events, pausing, crashes | 49 | 49 | 49 |
+| `tls`: https to the bucket and from actors, refused certificates | 17 | 17 | not run |
 
 What this does and does not show:
 
@@ -30,6 +31,9 @@ What this does and does not show:
 - The checks were written with the Blood version and found real faults in it. The worst: a node that
   was paused for longer than its lease answered 317 of 320 reads from its old copy after it woke up.
   The Rust version exits in that case. The Blood version now fences its actors.
+- `tls` is not run on the Rust version because it accepts only the public authorities that are built
+  into it, and the checks make their own. The Blood version also passes the other seven suites with
+  its bucket behind https (`--tls`).
 - A crash in application code differs. In the Rust version it ends one WebAssembly instance. Here it
   ends the application's process on that node: every event running there fails or is retried, and
   every actor there loses what it held in memory. Stored data is safe in both.
@@ -85,14 +89,27 @@ Every answer of the bucket is delayed by 15 ms, which is closer to a real one. T
 | 3 nodes: write one actor every 100 ms | — | — | 32 / 32 | 4.55 / 6.04 |
 | 3 nodes: write 64 actors, 64 clients | 1,527 | 886 | 33 / 62 | 42 / 411 |
 
+### A bucket behind https
+
+The Blood version alone, with `local_s3` in memory and no delay; medians of three runs of 1.5
+seconds. Connections are kept open, so what is left is the encryption. The other workloads differ
+by less than their runs do.
+
+| Workload | http, req/s | https, req/s |
+|---|--:|--:|
+| Write one actor, 1 client | 2,362 | 2,298 |
+| Write 64 actors, 64 clients | 14,810 | 13,954 |
+| 3 nodes: write one actor, 1 client | 2,082 | 1,919 |
+| 3 nodes: write 64 actors, 64 clients | 11,312 | 11,027 |
+
 ### Size and start
 
 | | Blood | Rust |
 |---|--:|--:|
-| `cytra` program | 6.3 MB | 61.2 MB |
+| `cytra` program | 7.3 MB | 61.2 MB |
 | `counter` application | 531 kB (native) | 173 kB (WebAssembly) |
 | Start to first answer, bucket next door | 12 ms | 91 ms |
-| Memory after start | 13 MB | 41 MB |
+| Memory after start | 14 MB | 41 MB |
 | Memory after the runs, about 1,100 actors resident | 347 MB | 382 MB |
 | Restart after `kill -9` with an empty disk, to the first write | 15 s | 12 s |
 

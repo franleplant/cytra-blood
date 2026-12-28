@@ -10,12 +10,18 @@ namespace cytra_node
 }
 
 pub struct S3 {
-    addr: std.sys.SocketAddr
+    /// What to connect to and what to sign: `host` or `host:port`.
     host: str
+    /// Whether the endpoint speaks TLS.
+    secure: bool
+    /// The certificate authorities that this process trusts, for the bucket and for anybody else.
+    roots: Shared<tls.TrustStore>
     bucket: str
     zone: str
     access: str
     secret: str
+    /// Belongs to temporary credentials; empty with permanent ones.
+    token: str
     idle: Mutex<Vec<web.Conn>>
 }
 
@@ -24,33 +30,103 @@ pub enum PutIf { Always, Absent, Match(str) }
 
 const MAX_IDLE: u64 = 64
 
-/// `endpoint` is `http://host:port`; the bucket is addressed by path.
-pub fn S3.open(endpoint: str, bucket: str, zone: str, access: str, secret: str) -> S3 needs { std.sys.Dns } fails { S3Error } {
-    if !endpoint.starts_with("http://") { fail S3Error.Io("only http:// endpoints are supported, not $endpoint") }
-    let rest = endpoint[7..endpoint.len()].clone()
-    let host = rest.replace("/", "")
+/// Where a bucket is and who asks for it.
+pub struct Account {
+    /// `https://host[:port]` or `http://host[:port]`; empty means Amazon S3 in `zone`. The bucket is
+    /// addressed by path.
+    endpoint: str
+    bucket: str
+    zone: str
+    access: str
+    secret: str
+    token: str = ""
+}
+
+pub fn S3.open(a: Account, move roots: Shared<tls.TrustStore>) -> S3 fails { S3Error } {
+    let endpoint = if a.endpoint == "" { "https://s3.${a.zone}.amazonaws.com" } else { a.endpoint.clone() }
+    let .Some((secure, host, path)) = split_url(endpoint) else {
+        Shared.release(move roots)
+        fail S3Error.Io("the endpoint must start with https:// or http://, not $endpoint")
+    }
     S3 {
-        addr: resolve(host)?, host, bucket: bucket.clone(), zone: zone.clone(),
-        access: access.clone(), secret: secret.clone(), idle: Mutex.new(Vec.new_linear<web.Conn>())
+        host, secure, roots: move roots, bucket: a.bucket.clone(), zone: a.zone.clone(),
+        access: a.access.clone(), secret: a.secret.clone(), token: a.token.clone(), idle: Mutex.new(Vec.new_linear<web.Conn>())
     }
 }
 
-/// `host:port` or `host` (port 80), as a name or an address.
-pub fn resolve(host: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { S3Error } {
-    let colon = host.find(":") ?? host.len()
-    let port = if colon < host.len() { std.num.parse_u64(host[colon + 1..host.len()]) ?? 0 } else { 80 }
-    if port == 0 || port > 65535 { fail S3Error.Io("bad port in $host") }
-    let name = host[0..colon].clone()
-    let direct = try std.sys.SocketAddr.parse_ip(name, port.to_u16())
-    if direct is .Ok(a) { return a }
+/// Whether a URL is https, its `host[:port]`, and its path with the query.
+pub fn split_url(url: str) -> Option<(bool, str, str)> {
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { return .None }
+    let rest = url[if secure { 8 } else { 7 }..url.len()].clone()
+    let end = std.num.min(rest.find("/") ?? rest.len(), rest.find("?") ?? rest.len())
+    let path = rest[end..rest.len()].clone()
+    .Some((secure, rest[0..end].clone(), if path.starts_with("/") { path } else { "/$path" }))
+}
+
+/// The certificate authorities in the PEM file, or those of the system when the name is empty.
+pub fn load_roots(file: str) -> Shared<tls.TrustStore> needs { std.sys.Fs, std.sys.TlsRoots } fails { S3Error } {
+    if file == "" {
+        return Shared.new(tls.TrustStore.system() catch { e => fail S3Error.Io("the system's certificate authorities: $e") })
+    }
+    let pem = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(file, mut pem) catch { e => fail S3Error.Io("$file: ${e.kind}") }
+    let store = tls.TrustStore.from_pem(pem.view_of()) catch { e => fail S3Error.Io("$file: $e") }
+    if store.len() == 0 { fail S3Error.Io("$file has no usable certificate") }
+    Shared.new(store)
+}
+
+fn split_port(host: str, port: u16) -> (str, u16) fails { S3Error } {
+    let colon = host.find(":") catch { NotFound => return (host.clone(), port) }
+    let n = std.num.parse_u64(host[colon + 1..host.len()]) ?? 0
+    if n == 0 || n > 65535 { fail S3Error.Io("bad port in $host") }
+    (host[0..colon].clone(), n.to_u16())
+}
+
+/// The addresses of `host` or `host:port`, given as a name or an address.
+pub fn resolve(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { S3Error } {
+    let (name, at) = split_port(host, port)?
+    let direct = try std.sys.SocketAddr.parse_ip(name, at)
+    if direct is .Ok(a) { return [a] }
     let ips = std.sys.Dns.resolve(name) catch { _ => fail S3Error.Io("cannot resolve $name") }
-    let addrs = std.sys.SocketAddr.from_dns(ips, port.to_u16()) catch { _ => fail S3Error.Io("cannot resolve $name") }
+    let addrs = std.sys.SocketAddr.from_dns(ips, at) catch { _ => fail S3Error.Io("cannot resolve $name") }
     if addrs.len() == 0 { fail S3Error.Io("cannot resolve $name") }
-    addrs[0]
+    addrs
+}
+
+fn refusal(e: S3Error) -> web.Error { if e is .Io(why) { web.Error.Io(why.clone()) } else { web.Error.Io("$e") } }
+
+/// Connects to `host` or `host:port`, trying its addresses in turn, and makes sure that it is that
+/// host when `secure`. Reads fail past `deadline_ns`.
+pub fn dial(host: str, secure: bool, roots: Shared<tls.TrustStore>, deadline_ns: u64) -> web.Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { web.Error } {
+    let port: u16 = if secure { 443 } else { 80 }
+    let addrs = resolve(host, port) catch { e => fail refusal(e) }
+    let why = web.Error.Timeout
+    for a in addrs {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { fail web.Error.Timeout }
+        let ms = std.num.max((deadline_ns - now) / 1_000_000, 1)
+        match move try std.sys.Net.connect(a, .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: (ms % 1000 * 1_000_000).to_i64() })) {
+            .Err(e) => { why = if e.kind is .TimedOut { web.Error.Timeout } else { web.Error.Io("connect: ${e.kind}") } }
+            .Ok(fd) => {
+                let c = web.Conn.new(move fd)
+                c.deadline_ns = deadline_ns
+                if secure {
+                    if (try c.start_tls(host[0..host.find(":") ?? host.len()], roots)) is .Err(e) {
+                        web.Conn.close(move c)
+                        fail e.clone()
+                    }
+                }
+                return move c
+            }
+        }
+    }
+    fail why
 }
 
 pub fn S3.close(move s: S3) needs { std.sys.Net } {
-    let S3 { addr, host, bucket, zone, access, secret, idle } = move s
+    let S3 { host, secure, roots, bucket, zone, access, secret, token, idle } = move s
+    Shared.release(move roots)
     let conns = Mutex.into_inner(move idle)
     conns.drain_with({ move c => web.Conn.close(move c) })
 }
@@ -88,12 +164,18 @@ pub fn civil(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
 }
 
-fn S3.sign(s: S3, mut q: web.Request, path: str, query: str) needs { std.sys.Clock } {
-    let date = amz_date(std.sys.Clock.wall().ns / 1_000_000_000)
+pub fn S3.sign(s: S3, mut q: web.Request, path: str, query: str, now_secs: i64) {
+    let date = amz_date(now_secs)
     let day = date[0..8].clone()
     let digest = web.hex(std.crypto.sha256(q.body.view_of()))
     let signed = "host;x-amz-content-sha256;x-amz-date"
-    let canonical = "${q.method}\n$path\n$query\nhost:${s.host}\nx-amz-content-sha256:$digest\nx-amz-date:$date\n\n$signed\n$digest"
+    let token = ""
+    if s.token != "" {
+        signed.push(";x-amz-security-token")
+        token = "x-amz-security-token:${s.token}\n"
+        q.push_header("x-amz-security-token", s.token)
+    }
+    let canonical = "${q.method}\n$path\n$query\nhost:${s.host}\nx-amz-content-sha256:$digest\nx-amz-date:$date\n$token\n$signed\n$digest"
     let scope = "$day/${s.zone}/s3/aws4_request"
     let text = "AWS4-HMAC-SHA256\n$date\n$scope\n${web.hex(std.crypto.sha256(canonical))}"
     let k = hmac("AWS4${s.secret}", day)
@@ -106,17 +188,17 @@ fn S3.sign(s: S3, mut q: web.Request, path: str, query: str) needs { std.sys.Clo
 }
 
 /// Sends a request, once more on a new connection if a pooled one turned out to be closed.
-fn S3.send(s: S3, method: str, key: str, query: str, move body: std.bytes.Bytes, headers: Vec<web.Header>) -> web.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
+fn S3.send(s: S3, method: str, key: str, query: str, move body: std.bytes.Bytes, headers: Vec<web.Header>) -> web.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { S3Error } {
     let path = "/${s.bucket}" 
     if key.len() > 0 { path.push("/"); path.push(encode_path(key)) }
     let q = web.Request { method: method.clone(), url: if query.len() > 0 { "$path?$query" } else { path.clone() }, headers: headers.clone(), body }
-    s.sign(mut q, path, query)
+    s.sign(mut q, path, query, std.sys.Clock.wall().ns / 1_000_000_000)
     let pooled = Mutex.with(s.idle, { mut v => if v.len() > 0 { (try v.pop_linear()).ok() } else { Option<web.Conn>.None } })
     if move pooled is .Some(c) {
         if s.exchange(move c, q) is .Ok(r) { return r }
     }
-    let fd = std.sys.Net.connect(s.addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { std.sys.IoError { kind, .. } => fail S3Error.Io("connect: $kind") }
-    s.exchange(web.Conn.new(move fd), q)?
+    let c = dial(s.host, s.secure, s.roots, std.sys.Clock.now() + 5_000_000_000) catch { e => fail S3Error.Io("${s.host}: $e") }
+    s.exchange(move c, q)?
 }
 
 fn S3.exchange(s: S3, move conn: web.Conn, q: web.Request) -> Result<web.Response, S3Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -149,7 +231,7 @@ fn refused(r: web.Response) -> S3Error {
     S3Error.Status { status: r.status, body: r.body.to_str() ?? "" }
 }
 
-pub fn S3.get(s: S3, key: str) -> Option<Blob> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
+pub fn S3.get(s: S3, key: str) -> Option<Blob> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { S3Error } {
     let r = s.send("GET", key, "", std.bytes.Bytes.new(), [])?
     if r.status == 404 { return .None }
     if r.status != 200 { fail refused(r) }
@@ -160,7 +242,7 @@ pub fn S3.get(s: S3, key: str) -> Option<Blob> needs { std.sys.Net, std.sys.Poll
 
 /// Writes an object and returns its new version. After an ambiguous failure a conditional write
 /// may answer `Precondition` for its own earlier attempt: the caller compares what is stored.
-pub fn S3.put(s: S3, key: str, move body: std.bytes.Bytes, cond: PutIf) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
+pub fn S3.put(s: S3, key: str, move body: std.bytes.Bytes, cond: PutIf) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { S3Error } {
     let headers: Vec<web.Header> = match cond {
         .Always => []
         .Absent => [web.Header { name: "if-none-match", value: "*" }]
@@ -172,13 +254,13 @@ pub fn S3.put(s: S3, key: str, move body: std.bytes.Bytes, cond: PutIf) -> str n
     r.header("etag") ?? ""
 }
 
-pub fn S3.delete(s: S3, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
+pub fn S3.delete(s: S3, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { S3Error } {
     let r = s.send("DELETE", key, "", std.bytes.Bytes.new(), [])?
     if r.status != 204 && r.status != 200 && r.status != 404 { fail refused(r) }
 }
 
 /// Every key with the prefix, in order, up to `limit`.
-pub fn S3.list(s: S3, prefix: str, limit: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
+pub fn S3.list(s: S3, prefix: str, limit: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { S3Error } {
     let out: Vec<str> = []
     let token = ""
     while out.len() < limit {

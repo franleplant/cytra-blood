@@ -2,12 +2,57 @@
 /// so keep it on loopback.
 ///
 ///   local_s3 --data DIR --listen 127.0.0.1:9000 --bucket NAME [--memory] [--delay-ms N] [--log]
+///            [--cert CHAIN.pem --key KEY.pem]
 ///
-/// `--memory` keeps objects in memory, `--delay-ms` answers later, as a distant bucket would, and
+/// With a certificate it speaks https. `--memory` keeps objects in memory, `--delay-ms` answers later, as a distant bucket would, and
 /// `--log` prints every request.
 namespace local_s3
 
-pub linear struct Client { store: Shared<Store>, fd: std.os.Fd, delay_ms: i64, log: bool }
+pub struct Site {
+    store: Store
+    /// Whether the server speaks TLS, and then its one identity.
+    secure: bool
+    tls: Mutex<Vec<tls.TlsServer>>
+    delay_ms: i64
+    log: bool
+}
+pub linear struct Client { site: Shared<Site>, fd: std.os.Fd }
+
+fn Site.open(data: str, cert: str, key: str, delay_ms: i64) -> Site needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Error, tls.ServerConfigError } {
+    let args = std.os.args()
+    let own = identity(cert, key)?
+    match move try Store.open(data, args.contains("--memory")) {
+        .Ok(store) => Site { store: move store, secure: cert != "", tls: Mutex.new(move own), delay_ms, log: args.contains("--log") }
+        .Err(e) => {
+            own.drain_with({ move t => t.close() })
+            fail e
+        }
+    }
+}
+
+fn Site.close(move s: Site) {
+    let Site { store, tls: identity, .. } = move s
+    Mutex.into_inner(move identity).drain_with({ move t => t.close() })
+    Store.close(move store)
+}
+
+fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut b)?
+    b
+}
+
+/// The identity in a certificate file, leaf first, and a key file; none without a certificate.
+fn identity(cert: str, key: str) -> Vec<tls.TlsServer> needs { std.sys.Fs } fails { std.sys.IoError, tls.ServerConfigError } {
+    if cert == "" { return Vec.new_linear<tls.TlsServer>() }
+    let own = tls.ServerIdentity.from_pem(read_file(cert)?.view_of(), read_file(key)?.view_of(), [])?
+    let all = Vec.new_linear<tls.ServerIdentity>()
+    all.push_linear(move own)
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: move all, fallback: .Some(0) })?
+    let out = Vec.new_linear<tls.TlsServer>()
+    out.push_linear(move server)
+    move out
+}
 
 fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
 
@@ -176,12 +221,20 @@ fn serve_conn(s: Store, mut c: web.Conn, delay_ms: i64, log: bool) needs { std.s
     }
 }
 
-fn client_main(move a: Client) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
-    let Client { store, fd, delay_ms, log } = move a
+fn client_main(move a: Client) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let Client { site, fd } = move a
     let c = web.Conn.new(move fd)
-    Shared.with(store, { s => serve_conn(s, mut c, delay_ms, log) ?? () })
+    Shared.with(site, { s =>
+        try {
+            if s.secure {
+                let seed = web.fresh_seed()?
+                c.accept_tls(Mutex.with(s.tls, { v => v[0].handshake(seed) }))?
+            }
+            serve_conn(s.store, mut c, s.delay_ms, s.log)?
+        } catch { _ => () }
+    })
     web.Conn.close(move c)
-    Shared.release_with(move store, { move s => Store.close(move s) })
+    Shared.release_with(move site, { move s => Site.close(move s) })
 }
 
 fn flag(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -192,32 +245,32 @@ fn flag(name: str, fallback: str) -> str needs { std.sys.Env } {
     fallback.clone()
 }
 
-pub fn main() fails { std.sys.IoError, std.Malformed, Error } {
+pub fn main() fails { std.sys.IoError, std.Malformed, Error, tls.ServerConfigError } {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let data = flag("--data", ".local-s3")
         let listen = flag("--listen", "127.0.0.1:9000")
-        let opened = Store.open(data, std.os.args().contains("--memory"))?
-        let bucket = flag("--bucket", "")
+        let cert = flag("--cert", "")
         let delay_ms = std.num.parse_i64(flag("--delay-ms", "0")) ?? 0
-        if bucket.len() > 0 { opened.create_bucket(bucket) catch { e => std.sys.Stdio.eprintln("bucket: $e") } }
-        let log = std.os.args().contains("--log")
-        let store = Shared.new(move opened)
-        defer Shared.release_with(move store, { move s => Store.close(move s) })
+        let opened = Site.open(data, cert, flag("--key", ""), delay_ms)?
+        let bucket = flag("--bucket", "")
+        if bucket.len() > 0 { opened.store.create_bucket(bucket) catch { e => std.sys.Stdio.eprintln("bucket: $e") } }
+        let site = Shared.new(move opened)
+        defer Shared.release_with(move site, { move s => Site.close(move s) })
         let l = std.sys.Net.listen(std.sys.SocketAddr.parse(listen)?, std.sys.ListenOptions { backlog: 1024 })?
         defer std.sys.Net.close_quiet(move l)
-        std.sys.Stdio.eprintln("local_s3 serving $data on http://$listen")
+        std.sys.Stdio.eprintln("local_s3 serving $data on ${if cert == "" { "http" } else { "https" }}://$listen")
         let threads = Vec.new_linear<std.sys.Thread<()>>()
         defer threads.drain_with({ move t => std.sys.Thread.join(move t) })
         while true {
             let fd = std.sys.Net.accept(l)?
             web.reap(mut threads)
-            match move std.sys.Thread.spawn(Client { store: store.share(), fd: move fd, delay_ms, log }, web.conn_thread(), { move a => client_main(move a) }) {
+            match move std.sys.Thread.spawn(Client { site: site.share(), fd: move fd }, web.conn_thread(), { move a => client_main(move a) }) {
                 .Ok(t) => threads.push_linear(move t)
                 .Err(e) => {
                     let std.sys.Thread.SpawnError { arg, error } = move e
-                    let Client { store: again, fd: unused, delay_ms: _, log: _ } = move arg
+                    let Client { site: again, fd: unused } = move arg
                     std.sys.Net.close_quiet(move unused)
-                    Shared.release_with(move again, { move s => Store.close(move s) })
+                    Shared.release_with(move again, { move s => Site.close(move s) })
                 }
             }
         }

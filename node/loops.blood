@@ -25,7 +25,7 @@ fn worker_main(move w: Worker) needs { std.sys.Net, std.sys.Process, std.sys.Fs,
 
 /// Writes this node's lease over the version `etag`. It may serve cells for `ttl_ms` from before
 /// the write. False if the record is not that version any more.
-fn Node.write_lease(n: Node, cond: PutIf) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.write_lease(n: Node, cond: PutIf) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     let until = now_ms() + n.options.ttl_ms
     let l = Lease { session: n.session.clone(), advertise: n.options.advertise.clone(), expires_ms: until }
     match try n.s3.put(lease_path(n.options.id), json_body(l), cond) {
@@ -50,7 +50,7 @@ fn Node.fence_all(n: Node) {
 }
 
 /// The first lease. An earlier run of this node may still answer until its own lease ends.
-fn Node.take_lease(n: Node) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Fail } {
+fn Node.take_lease(n: Node) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Dns, std.sys.Random } fails { Fail } {
     let told = false
     while true {
         let cond: PutIf = .Absent
@@ -69,7 +69,7 @@ fn Node.take_lease(n: Node) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, st
 }
 
 /// False when another process took this node's name.
-fn Node.renew_lease(n: Node) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.renew_lease(n: Node) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     if n.write_lease(.Match(Mutex.with(n.lease_etag, { e => e.clone() })))? { return true }
     // An answer that got lost leaves a record of ours under a version we do not know.
     let .Some(b) = n.s3.get(lease_path(n.options.id)) catch { e => fail from_s3(e) } else { return n.write_lease(.Absent)? }
