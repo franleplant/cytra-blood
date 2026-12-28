@@ -23,6 +23,7 @@ You need Blood 0.0.25 (it breaks with every release, so the version matters), cl
 Nodes need none of these. All of this was tested on Linux only.
 
 ```sh
+sh vendor/fetch.sh    # Blood's SQL engine with a patch; needs git
 blood build cytra_node.main --release -o bin/cytra
 blood build local_s3.main --release -o bin/local_s3
 BLOOD_CPU=-mno-simd128 blood build counter.event --release --target wasm32-unknown-unknown --emit cdylib -o bin/counter.wasm
@@ -53,6 +54,9 @@ Without `CYTRA_ENDPOINT` the bucket is at Amazon S3 in that region. For another 
 `https://host[:port]`; the bucket goes in the path. The provider must support conditional writes
 (`If-Match` and `If-None-Match`). Certificates are checked against the system's authorities, or
 against those in the PEM file that `SSL_CERT_FILE` names. The same goes for what actors fetch.
+
+Actors can fetch from public addresses only. `CYTRA_FETCH_PRIVATE=1` lets them reach the machine
+itself and private networks too, for local use or when you trust the application.
 
 Two warnings. TLS comes from Blood's own `pkg/tls`, which its authors call early and unaudited. And
 only the connection to the bucket and outbound fetches use it: the public port and the traffic
@@ -103,6 +107,7 @@ They have the routes of the examples of the same name in the Rust version.
 | `sdk/` | the actor SDK and the protocol between node and program |
 | `web/` | a small HTTP/1.1 server and client |
 | `s3/` | `local_s3`, an S3 server for local use |
+| `vendor/` | the patch that gives Blood's SQL engine a time limit |
 | `bench/` | the checks and measurements, which run either version |
 
 ## The sandbox
@@ -114,20 +119,30 @@ workflow run each see a new one.
 
 - An instance has its own memory, at most 128 MiB. It cannot reach any other, nor make a system call.
   Its only way out is the host calls that the SDK makes, and the node checks and answers those.
-- An event may run for 30 seconds (`CYTRA_EVENT_TIMEOUT_MS`), calls included.
+- An event may run for 30 seconds (`CYTRA_EVENT_TIMEOUT_MS`), calls included. Its SQL is stopped after
+  nine tenths of that, and the event gets an error. A statement that is cut short changes nothing.
+  D1 databases give each call, migrations included, the same time.
 - An instance that crashes or runs for too long is dropped, and its event fails. The other actors
   notice nothing.
+- `fetch` does not reach private addresses: the machine itself, private networks, or the address where
+  clouds keep credentials. The node checks the address that it connects to, not the name.
+- Behind this is a second wall, for a fault in wasm2c, clang or `node/sandbox/` that lets an actor out.
+  [A system call filter](node/sandbox/jail.c) (seccomp) leaves the process only what it needs to
+  compute and to talk to the node. It cannot open a file or a socket, start a program, touch another
+  process, or make memory runnable. Linux only, on x86-64 and arm64; the second is untested.
 
 `bench check sandbox` deploys [a hostile application](bench/hostile/hostile.c) that tries to break these
-rules. What the sandbox does not do:
+rules, and runs [native code](bench/hostile/escape.c) behind the second wall. What the sandbox does not
+do:
 
-- There is one wall. The process has the rights of the user who started the node, so a fault in
-  wasm2c, clang or `node/sandbox/` that lets an actor out lets it out all the way. Nobody has audited
-  how these parts are put together.
+- The second wall protects the machine, not the actors from each other: one that got out of its
+  instance could read the memory of the others in the process and make host calls as them.
+- Nobody has audited how these parts are put together, and a fault in the kernel or in the node's
+  handling of host calls is outside both walls.
 - `cytra deploy` reads the module with wasm2c and clang, on the machine where you run it. For a
   stranger's module, run it in a container.
-- An actor can keep the node busy with a slow SQL statement, which has no time limit, and can `fetch`
-  from any address that the node can reach, also on a private network.
+- SQL runs in the node. Until its time is up a statement can use a whole CPU, and up to 128 MiB of
+  memory for its results.
 - All actors of a deployment share its KV, D1 and R2 bindings and may call each other.
 
 ## Checks
@@ -165,8 +180,7 @@ Compared with the Rust version:
 - Restoring a large actor page by page: here an actor is downloaded whole before its first event.
 - Spreading and rebalancing actors by load: an actor lives where it was first used.
 - Cron expressions with seconds: here they have five fields.
-- A time limit for a single SQL statement, and renewing the lease of a queue batch while a slow
-  handler runs.
+- Renewing the lease of a queue batch while a slow handler runs.
 - Giving actors up on `SIGTERM`: other nodes wait for the lease to run out.
 - `cytra dev`, `cytra diagnose`, and the commands for R2 and D1. D1 migrations run by themselves
   when a database is first used after a deployment.

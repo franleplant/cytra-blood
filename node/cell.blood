@@ -32,7 +32,7 @@ fn db_path(n: Node, key: str) -> str {
     "${n.options.data_dir}/$name.db"
 }
 
-fn sql(e: bsqlite.Error) -> Fail { failed("sql: ${bsqlite.error_text(e)}") }
+fn sql(e: bsqlite.Error) -> Fail { failed(if e is .Interrupted { "sql: the event has no time left for this statement" } else { "sql: ${bsqlite.error_text(e)}" }) }
 fn io(e: std.sys.IoError) -> Fail { unavailable("disk: $e") }
 fn json_body<T: std.Json>(v: T) -> std.bytes.Bytes { cytra.encode<T>(v) }
 fn read_json<T: std.Json>(b: Blob) -> T fails { Fail } { cytra.decode<T>(b.body.view_of()) catch { e => fail unavailable("bucket: ${e.message}") } }

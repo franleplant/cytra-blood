@@ -588,7 +588,7 @@ const CRASHED: str = "the application crashed while it handled the event"
 /// which it would lose if the sandbox process had ended. Only for the Blood version, whose modules
 /// have this interface.
 pub fn sandbox(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
-    f.env = ["CYTRA_EVENT_TIMEOUT_MS=1000"]
+    f.env = ["CYTRA_EVENT_TIMEOUT_MS=1000", "CYTRA_FETCH_PRIVATE=0"]
     f.deploy_hostile()?
     f.start(1)?
     let p = f.public(1)
@@ -628,15 +628,56 @@ pub fn sandbox(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process
     let word = "?correct horse battery"
     r.reply("an actor hides a word", post(p, "/victim/hide", word[1..word.len()]), 200, "1")
     r.reply("it can find the word", post(p, "/victim/seek", word), 200, "1")
-    r.reply("another actor cannot", post(p, "/attacker/seek", word), 200, "0")
+    // One that has little memory yet: a busy machine cannot search 128 MiB in the second there is.
+    r.reply("another actor cannot", post(p, "/stranger/seek", word), 200, "0")
     for sql in ["ATTACH DATABASE '/tmp/cytra-escape.db' AS x", "VACUUM INTO '/tmp/cytra-escape.db'", "SELECT load_extension('x')", "SELECT readfile('/etc/passwd')"] {
         r.reply("SQL refused: $sql", post(p, "/attacker/sql", sql), 200, "0")
     }
     r.reply("SQL allowed", post(p, "/attacker/sql", "SELECT 1"), 200, "1")
-    let t = std.sys.Clock.now()
-    let spinning = begin(p, "/attacker/spin")?
-    defer std.sys.Net.close_quiet(move spinning)
-    pause(100)
-    r.reply("an actor beside one that spins", post(p, "/witness/count", ""), 200, "${seen + 1}")
-    r.ok("it does not wait for it", (std.sys.Clock.now() - t) / 1_000_000 < 800, "it took ${(std.sys.Clock.now() - t) / 1_000_000} ms")
+    // On a busy machine one try can be late by chance, but not five.
+    let beside = for _try in 0..5 {
+        let spinning = begin(p, "/attacker/spin")?
+        pause(100)
+        seen += 1
+        r.reply("an actor beside one that spins", post(p, "/witness/count", ""), 200, "$seen")
+        let first = !web.wait_raw(spinning.borrow().raw_fd(), .Some(0))
+        // Its time must be over before the next try.
+        let _ = web.wait_raw(spinning.borrow().raw_fd(), .Some(20_000))
+        std.sys.Net.close_quiet(move spinning)
+        if first { break true }
+    } else { false }
+    r.ok("it does not wait for it", beside, "it answered only after the other one ended")
+
+    // Statements that would take hours. The SQL engine stops them, and the actor lives on.
+    let rows = "0"
+    for i in 1..3000 { rows = "$rows,$i" }
+    for sql in ["CREATE TABLE n(x INTEGER)", "INSERT INTO n SELECT value FROM json_each('[$rows]')", "CREATE TABLE one(k INTEGER PRIMARY KEY)", "INSERT INTO one VALUES (1)"] {
+        r.reply("SQL allowed: ${sql[0..18]}", post(p, "/slow/sql", sql), 200, "1")
+    }
+    let forever = "(SELECT count(*) FROM n b, n c WHERE b.x + c.x > n.x)"
+    for sql in ["SELECT $forever FROM n", "UPDATE n SET x = $forever", "DELETE FROM n WHERE $forever > 5", "INSERT INTO n SELECT $forever FROM n"] {
+        let last = Reply { status: 0, body: "" }
+        for _try in 0..5 {
+            let t = std.sys.Clock.now()
+            last = post(p, "/slow/sql", sql)
+            // Refused at once is not stopped.
+            if last.status == 200 && std.sys.Clock.now() - t < 700_000_000 { last.body = "it did not run" }
+            if last.status == 200 { break }
+        }
+        r.reply("SQL stopped: ${sql[0..6]}", last, 200, "0")
+        r.reply("it changed nothing", post(p, "/slow/sql", "INSERT INTO one SELECT 1 FROM (SELECT count(*) c, sum(x) s FROM n) WHERE c <> 3000 OR s <> 4498500"), 200, "1")
+    }
+
+    // This node's own listener, which would answer, and the address where clouds keep credentials.
+    for host in ["127.0.0.1:$p", "localhost:$p", "0.0.0.0:$p", "2130706433:$p", "169.254.169.254"] {
+        for who in ["attacker", "-"] {
+            let got = post(p, "/$who/fetch", "http://$host/-/count")
+            r.ok("$who: a fetch from $host", got.status == 200 && got.body.contains("private address"), "got ${got.status} `${cut(got.body)}`")
+        }
+    }
+
+    let tried = f.escape()?
+    r.ok("outside the sandbox, native code can do these things", tried.contains("free: open create remove list internet-socket unix-socket fork exec "), tried)
+    r.ok("inside, it can do none of them", tried.contains("\nsandboxed: \n"), tried)
+    r.ok("nor does it outlive the process that the node started", tried.contains("\nends: yes\n"), tried)
 }

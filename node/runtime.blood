@@ -324,6 +324,7 @@ fn Node.node_event(n: Node, i: u64, key: str, code: u8, body: [u8]) -> std.bytes
     let app = Mutex.with(n.app, { a => a.facts_for(kind, name) })
     let now = now_ms()
     Mutex.with(n.slots[i].body, { mut b =>
+        b.sql_until_ns = n.sql_deadline()
         begin(mut b)?
         let r = cytra.wire.Reader {}
         match kind {

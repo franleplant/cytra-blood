@@ -74,6 +74,8 @@ fn Fleet.environment(f: Fleet) -> Vec<str> needs { std.sys.Env } {
     set(mut all, "AWS_ACCESS_KEY_ID=local")
     set(mut all, "AWS_SECRET_ACCESS_KEY=local-secret")
     set(mut all, "CYTRA_TTL_MS=${f.o.ttl_ms}")
+    // The suites run their own servers for actors to fetch from.
+    set(mut all, "CYTRA_FETCH_PRIVATE=1")
     for v in f.env { set(mut all, v) }
     all
 }
@@ -168,6 +170,23 @@ pub fn Fleet.deploy_hostile(f: Fleet) needs { std.sys.Process, std.sys.Env } fai
     cmd.args = ["deploy", dir]
     cmd.env = .Some(f.environment())
     let _ = tool(cmd)?
+}
+
+/// Runs native code in the sandbox, as if an application had got out of its translation. Says what
+/// that code could do; see bench/hostile/escape.c.
+pub fn Fleet.escape(f: Fleet) -> str needs { std.sys.Process, std.sys.Env } fails { Bad } {
+    let source = "${f.o.examples}/../bench/hostile/escape.c"
+    let cc = std.sys.Env.var("BLOOD_CC") ?? "clang"
+    let (library, driver) = ("${f.o.dir}/escape.so", "${f.o.dir}/escape")
+    let one = std.sys.command(cc)
+    one.args = ["-shared", "-fPIC", "-O1", "-I${f.o.examples}/../node/sandbox", "-o", library.clone(), source.clone()]
+    let _ = tool(one)?
+    let two = std.sys.command(cc)
+    two.args = ["-DDRIVER", "-O1", "-o", driver.clone(), source]
+    let _ = tool(two)?
+    let run = std.sys.command(driver)
+    run.args = [f.o.cytra.clone(), library, "${f.o.dir}/escape.sock"]
+    tool(run)?
 }
 
 /// Applies the migrations of a deployed example, for a build that has a command for it.
