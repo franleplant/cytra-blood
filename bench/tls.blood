@@ -1,0 +1,97 @@
+/// Certificates made with the `openssl` program, and the checks of https in both directions: to the
+/// bucket and from an actor.
+namespace bench
+
+fn openssl(dir: str, args: str) needs { std.sys.Process } fails { Bad } {
+    let cmd = std.sys.command("openssl")
+    for a in args.replace("@", "$dir/").split(" ") { cmd.args.push(a.clone()) }
+    let _ = tool(cmd)?
+}
+
+/// A certificate authority `NAME.pem`.
+fn authority(dir: str, name: str) needs { std.sys.Process } fails { Bad } {
+    openssl(dir, "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=$name -addext keyUsage=critical,keyCertSign -keyout @$name.key -out @$name.pem")?
+}
+
+fn write(path: str, text: str) needs { std.sys.Fs } fails { Bad } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of()) catch { e => fail bad(io_error(e)) }
+}
+
+/// A certificate `NAME.pem` with its key `NAME.key`, for `names` such as `DNS:localhost`. `dates`
+/// are arguments that say how long it is valid.
+fn certificate(dir: str, ca: str, name: str, names: str, dates: str) needs { std.sys.Process, std.sys.Fs } fails { Bad } {
+    write("$dir/$name.ext", "subjectAltName=$names\n")?
+    write("$dir/$name.index", "")?
+    write("$dir/$name.cnf", "[ca]\ndefault_ca=d\n[d]\ndatabase=$dir/$name.index\nrand_serial=yes\nnew_certs_dir=$dir\ndefault_md=sha256\npolicy=p\n[p]\ncommonName=supplied\n")?
+    openssl(dir, "req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=$name -keyout @$name.key -out @$name.csr")?
+    openssl(dir, "ca -batch -notext -config @$name.cnf -cert @$ca.pem -keyfile @$ca.key -in @$name.csr -out @$name.pem -extfile @$name.ext $dates")?
+}
+
+/// What the bucket of a fleet with `tls` shows, signed by `ca.pem` in the fleet's directory.
+fn bucket_certificate(dir: str) needs { std.sys.Process, std.sys.Fs } fails { Bad } {
+    authority(dir, "ca")?
+    certificate(dir, "ca", "bucket", "DNS:localhost,IP:127.0.0.1", "-days 2")?
+}
+
+/// What `cytra cells` says about the bucket at an endpoint, or that it works.
+fn Fleet.probe(f: Fleet, endpoint: str, ca: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command(f.o.cytra)
+    cmd.args = ["cells"]
+    let env = f.environment()
+    set(mut env, "CYTRA_ENDPOINT=$endpoint")
+    set(mut env, "SSL_CERT_FILE=$ca")
+    cmd.env = .Some(env)
+    match try tool(cmd) { .Ok(_) => "works", .Err(e) => e.why }
+}
+
+/// Runs in a fleet with `tls`. The bad servers listen from +30 on.
+pub fn https(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll } fails { Bad } {
+    let dir = f.o.dir.clone()
+    let good = f.o.port
+    certificate(dir, "ca", "other-name", "DNS:elsewhere.test", "-days 2")?
+    certificate(dir, "ca", "expired", "DNS:localhost,IP:127.0.0.1", "-startdate 20200101000000Z -enddate 20200201000000Z")?
+    authority(dir, "stranger")?
+    certificate(dir, "stranger", "untrusted", "DNS:localhost,IP:127.0.0.1", "-days 2")?
+    let bad_ones: Vec<(str, str)> = [("other-name", "NameMismatch"), ("expired", "Expired"), ("untrusted", "UnknownIssuer")]
+    let port = good + 30
+    let program = f.o.s3.clone()
+    for b in bad_ones {
+        f.spawn(0, program, ["--data", "$dir/${b.0}", "--listen", "127.0.0.1:$port", "--bucket", "fleet", "--memory", "--cert", "$dir/${b.0}.pem", "--key", "$dir/${b.0}.key"])?
+        if !wait_port(port, 5000) { fail bad("no server with certificate ${b.0}") }
+        port += 1
+    }
+    f.spawn(0, program, ["--data", "$dir/plain", "--listen", "127.0.0.1:$port", "--bucket", "fleet", "--memory"])?
+    let _ = wait_port(port, 5000)
+
+    let ca = "$dir/ca.pem"
+    r.eq("a bucket by name", f.probe("https://localhost:$good", ca), "works")
+    r.eq("a bucket by address", f.probe("https://127.0.0.1:$good", ca), "works")
+    let refused = f.probe("https://localhost:$good", "$dir/stranger.pem")
+    r.ok("a bucket is refused when its authority is not trusted", refused.contains("CertError.UnknownIssuer"), refused)
+    let system = f.probe("https://localhost:$good", "")
+    r.ok("the system's authorities do not vouch for it either", system.contains("CertError.UnknownIssuer"), system)
+    for i in 0..bad_ones.len() {
+        let said = f.probe("https://localhost:${good + 30 + i.to_u16()}", ca)
+        r.ok("a bucket is refused with certificate: ${bad_ones[i].0}", said.contains("CertError.${bad_ones[i].1}"), said)
+    }
+    let plain = f.probe("https://localhost:$port", ca)
+    r.ok("a bucket without TLS is refused", plain != "works", plain)
+    let mixed = f.probe("http://localhost:$good", ca)
+    r.ok("http to a TLS port fails", mixed != "works", mixed)
+
+    f.deploy("counter", [])?
+    f.start(1)?
+    f.start(2)?
+    let p = f.public(1)
+    r.reply("a write over https", post(p, "/counter/x/inc", ""), 200, "1")
+    f.kill(1)
+    r.ok("another node reads it back", eventually(20_000) { post(f.public(2), "/counter/x/inc", "").body == "2" }, "no answer of 2")
+    let q = f.public(2)
+    r.reply("an actor fetches https", get(q, "/counter/x/fetch?url=https://localhost:$good/fleet/none"), 200, "404")
+    r.reply("an actor fetches https by address", get(q, "/counter/x/fetch?url=https://127.0.0.1:$good/fleet/none"), 200, "404")
+    for i in 0..bad_ones.len() {
+        let got = get(q, "/counter/x/fetch?url=https://localhost:${good + 30 + i.to_u16()}/fleet/none")
+        r.ok("an actor's fetch is refused with certificate: ${bad_ones[i].0}", got.status == 500 && got.body.contains(bad_ones[i].1), "${got.status} ${got.body}")
+    }
+    r.reply("the actor goes on", post(q, "/counter/x/inc", ""), 200, "3")
+}
