@@ -1,6 +1,6 @@
 {
   "name": "assets-d1",
-  "main": "../../bin/assets_d1",
+  "main": "../../bin/assets_d1.wasm",
   "assets": {
     "directory": "public",
     "binding": "ASSETS",

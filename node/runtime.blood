@@ -2,7 +2,7 @@
 /// transaction, and answering only when what it wrote or saw is durable.
 ///
 /// A cell's key is its class and name: `actor/<class>/<name>`, `kv/<namespace>`, `d1/<database>`,
-/// `queue/<name>` or `workflow/<name>/<instance>`. Actors run in the application process; the
+/// `queue/<name>` or `workflow/<name>/<instance>`. Actors run in the sandbox process; the
 /// node runs the others itself.
 namespace cytra_node
 

@@ -9,7 +9,8 @@
 /// it needs the `openssl` program. The Rust version has its own list, so --tls and the suite `tls`
 /// are not for it.
 ///
-/// Suites: counter, failover, cron, assets, chat, queues, workflows (all by default), and tls. Two runs at
+/// Suites: counter, failover, cron, assets, chat, queues, workflows, sandbox (all by default; the last
+/// not with --migrate, for it is about this version's own interface), and tls. Two runs at
 /// once need different --dir and --port; a run uses the 40 ports from --port on.
 namespace bench
 
@@ -35,6 +36,7 @@ fn suite(name: str, o: Options, mut r: Report) needs { std.sys.Net, std.sys.Proc
         "chat" => chat(mut f, mut r)?
         "queues" => queues(mut f, mut r)?
         "workflows" => workflows(mut f, mut r)?
+        "sandbox" => sandbox(mut f, mut r)?
         "tls" => https(mut f, mut r)?
         _ => fail bad("no suite $name")
     }
@@ -54,6 +56,7 @@ pub fn main() -> u8 {
         }
         if mode == "check" {
             let names: Vec<str> = if args.len() > 1 && !args[1].starts_with("--") { [args[1].clone()] } else { ["counter", "failover", "cron", "assets", "chat", "queues", "workflows"] }
+            if names.len() > 1 && !o.migrate { names.push("sandbox") }
             let passed: u64 = 0
             let failed: u64 = 0
             for name in names {

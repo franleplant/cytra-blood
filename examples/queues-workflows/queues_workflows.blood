@@ -16,11 +16,6 @@
 /// recorded and acknowledged.
 namespace queues_workflows
 
-fn wait(ms: i64) {
-    let never = std.sync.Semaphore.new(0)
-    let _ = never.acquire_timeout(1, std.time.Duration { ns: ms * 1_000_000 })
-}
-
 fn sink() -> cytra.ActorRef { cytra.actor("Sink", "main") }
 
 /// Records queue deliveries and counts workflow side effects.
@@ -212,7 +207,7 @@ fn consume(mut batch: cytra.Batch) needs { cytra.Host } fails { cytra.Error } {
         w.str(cytra.env("CYTRA_NODE_ID")? ?? "")
         w.end_object()
         let _ = sink().call("record", w.finish())?
-        if body.starts_with("slow") { wait(1500) }
+        if body.starts_with("slow") { cytra.sleep(1500)? }
         if batch.queue.ends_with("-dlq") {
             batch.messages[i].ack()
         } else if body.starts_with("retry") {
@@ -225,7 +220,7 @@ fn consume(mut batch: cytra.Batch) needs { cytra.Host } fails { cytra.Error } {
         }
     }
     if hold {
-        wait(600)
+        cytra.sleep(600)?
         let _ = sink().call_json<str, bool>("leave", batch.queue)?
     }
     if failed { fail cytra.error("deliberate consumer failure") }
@@ -292,12 +287,11 @@ fn worker(req: cytra.Request) -> cytra.Response needs { cytra.Host } fails { cyt
 }
 
 pub struct App {}
-impl cytra.State for App { fn close(move s: App) {} }
 
-fn App.handle(app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+fn App.handle(mut app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
     match event {
         .Fetch(req) => cytra.reply(worker(req)?)
-        .Actor(e) => if e.kind is .Drop { cytra.done() } else { sink_event(e.kind)? }
+        .Actor(e) => sink_event(e.kind)?
         .Queue(b) => {
             let batch = b.clone()
             let outcome = try consume(mut batch)
@@ -315,13 +309,10 @@ fn App.handle(app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Hos
     }
 }
 
-fn on_event(app: App, link: cytra.Link, event: cytra.Event) -> Result<std.bytes.Bytes, cytra.Error> needs { std.sys.Net, std.sys.Clock } {
-    provide { cytra.Host.Lane(link) } { try app.handle(event) }
-}
-fn lane(move l: cytra.Lane<App>) needs { std.sys.Net, std.sys.Clock } { cytra.run(move l, on_event) }
+@export("cytra_open") pub fn open() -> u64 { cytra.open(App {}) }
 
-pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, std.sys.Threads.Live } {
-        cytra.serve(App {}) { move l, options => std.sys.Thread.spawn(move l, options, { move x => lane(move x) }) }?
-    }
+@export("cytra_event") pub fn event(app: u64, code: u32, size: u32) {
+    provide { cytra.Sandbox } { provide { cytra.Host.Node } {
+        cytra.run<App>(app, code, size) { mut a, e => try a.handle(e) }
+    } }
 }

@@ -1,10 +1,12 @@
-/// A node: its cells, its lease, the application process and the listeners. Every thread of the
+/// A node: its cells, its lease, the sandbox process and the listeners. Every thread of the
 /// process reads one shared `Node`; what changes sits behind the locks below.
 namespace cytra_node
 
 pub struct Options {
     id: str
     data_dir: str
+    /// The path of this program.
+    cytra: str
     /// Where peers reach this node's internal listener.
     advertise: str
     ttl_ms: i64 = 10_000
@@ -46,7 +48,7 @@ pub struct Body {
     path: str = ""
     wal: Vec<std.os.Fd>
     wal_at: u64 = 0
-    /// Identifies this residency to the application process.
+    /// Identifies this residency to the sandbox process.
     activation: u64 = 0
     epoch: u64 = 0
     /// The last transaction captured from the WAL.

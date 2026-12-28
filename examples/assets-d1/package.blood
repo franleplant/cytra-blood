@@ -1,8 +1,9 @@
 Package {
     name: "assets_d1"
     version: "0.1.0"
-    entry: "assets_d1.main"
+    entry: "assets_d1.event"
+    ffi: Ffi { symbols: ["cytra_*"] }
     deps: [
-        Dep { name: "cytra", caps: [.Clock, .Env, .Net, .Scheduler] }
+        Dep { name: "cytra", caps: [], allow_ffi: true }
     ]
 }

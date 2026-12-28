@@ -43,6 +43,13 @@ pub fn send(port: u16, q: web.Request) -> Reply needs { std.sys.Net, std.sys.Clo
     web.Conn.close(move c)
     Reply { status: got.msg.status, body: got.msg.body.to_str() ?? "(binary)", headers: got.msg.headers.clone() }
 }
+/// Sends a request without waiting for the answer.
+fn begin(port: u16, url: str) -> std.os.Fd needs { std.sys.Net } fails { Bad } {
+    let fd = connect(port)?
+    let sent = try std.sys.Net.send(fd, "GET $url HTTP/1.1\r\nhost: x\r\n\r\n")
+    if sent is .Err(e) { std.sys.Net.close_quiet(move fd); fail bad("$e") }
+    fd
+}
 pub fn get(port: u16, url: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } { send(port, request("GET", url, "")) }
 pub fn post(port: u16, url: str, body: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } { send(port, request("POST", url, body)) }
 

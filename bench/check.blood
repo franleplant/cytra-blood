@@ -581,3 +581,62 @@ pub fn workflows(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Proce
     for i in 0..6 { once.push("${after.count("f$i:create-user")}${after.count("f$i:send-email")} ") }
     r.eq("without running a step again", once, "11 11 11 11 11 11 ")
 }
+
+const CRASHED: str = "the application crashed while it handled the event"
+
+/// Attacks from hostile/hostile.c. After each, an actor beside the attacker must still have its memory,
+/// which it would lose if the sandbox process had ended. Only for the Blood version, whose modules
+/// have this interface.
+pub fn sandbox(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.env = ["CYTRA_EVENT_TIMEOUT_MS=1000"]
+    f.deploy_hostile()?
+    f.start(1)?
+    let p = f.public(1)
+    let seen: i64 = 1
+    r.reply("the first event of an actor", post(p, "/witness/count", ""), 200, "1")
+    let attacks: Vec<(str, u16, str)> = [
+        ("read-outside", 500, CRASHED), ("write-outside", 500, CRASHED), ("write-next-page", 500, CRASHED),
+        ("call-wrong-type", 500, CRASHED), ("call-no-function", 500, CRASHED), ("trap", 500, CRASHED),
+        ("recurse", 500, CRASHED), ("recurse-in-calls", 500, CRASHED),
+        ("spin", 500, CRASHED), ("spin-in-calls", 500, CRASHED),
+        ("fake-end", 500, CRASHED), ("unknown-call", 500, CRASHED), ("args-outside", 500, CRASHED),
+        ("answer-outside", 500, CRASHED), ("take-outside", 500, CRASHED), ("no-answer", 500, CRASHED),
+        ("malformed-call", 500, "malformed message"), ("malformed-answer", 500, "malformed response"),
+        ("grow", 200, "127")
+    ]
+    for a in attacks {
+        for who in ["attacker", "-"] {
+            // The entry point has no storage to call.
+            let want = if who == "-" && a.0 == "malformed-call" { "storage belongs to actors" } else { a.2.clone() }
+            r.reply("$who: ${a.0}", post(p, "/$who/${a.0}", ""), a.1, want)
+        }
+        seen += 1
+        r.reply("its neighbor after ${a.0}", post(p, "/witness/count", ""), 200, "$seen")
+    }
+    r.reply("the attacker starts again", post(p, "/attacker/count", ""), 200, "1")
+    r.reply("the entry point answers", post(p, "/-/count", ""), 200, "1")
+    r.reply("it keeps nothing between requests", post(p, "/-/count", ""), 200, "1")
+    // Its instances are renewed and not made again; what one request left must be gone all the same.
+    let left: i64 = 0
+    for i in 0..60 {
+        let _ = post(p, "/-/hide", "correct horse battery")
+        if i % 20 == 19 { let _ = post(p, "/-/grow", "") }
+        if post(p, "/-/seek", "?correct horse battery").body != "0" || post(p, "/-/count", "").body != "1" { left += 1 }
+    }
+    r.num("nor does it leave anything in memory", left, 0)
+    r.reply("nor memory itself", post(p, "/-/grow", ""), 200, "127")
+    let word = "?correct horse battery"
+    r.reply("an actor hides a word", post(p, "/victim/hide", word[1..word.len()]), 200, "1")
+    r.reply("it can find the word", post(p, "/victim/seek", word), 200, "1")
+    r.reply("another actor cannot", post(p, "/attacker/seek", word), 200, "0")
+    for sql in ["ATTACH DATABASE '/tmp/cytra-escape.db' AS x", "VACUUM INTO '/tmp/cytra-escape.db'", "SELECT load_extension('x')", "SELECT readfile('/etc/passwd')"] {
+        r.reply("SQL refused: $sql", post(p, "/attacker/sql", sql), 200, "0")
+    }
+    r.reply("SQL allowed", post(p, "/attacker/sql", "SELECT 1"), 200, "1")
+    let t = std.sys.Clock.now()
+    let spinning = begin(p, "/attacker/spin")?
+    defer std.sys.Net.close_quiet(move spinning)
+    pause(100)
+    r.reply("an actor beside one that spins", post(p, "/witness/count", ""), 200, "${seen + 1}")
+    r.ok("it does not wait for it", (std.sys.Clock.now() - t) / 1_000_000 < 800, "it took ${(std.sys.Clock.now() - t) / 1_000_000} ms")
+}

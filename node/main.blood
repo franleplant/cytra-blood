@@ -3,6 +3,7 @@
 ///   cytra deploy DIR
 ///   cytra node --node-id ID --data-dir DIR --listen ADDR --internal-listen ADDR [--advertise ADDR]
 ///   cytra cells
+///   cytra sandbox SOCKET MODULE LIMIT_MS     (started by a node, to run the application)
 ///
 /// The bucket comes from the environment: CYTRA_BUCKET (`s3://name`), CYTRA_ENDPOINT (Amazon S3 by
 /// default), CYTRA_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN.
@@ -57,7 +58,7 @@ fn Node.open(move s3: S3, move listener: std.os.Fd, options: Options) -> Node ne
     Node {
         session: random_id(), s3: move s3, slots: move slots, registry: Mutex.new(registry), routes: Mutex.new(Map.new()),
         lease_until: Atomic.new(0i64), lease_etag: Mutex.new(""), term: Atomic.new(0u64), peer_key: key, app: Mutex.new(App {}), assets: Mutex.new(AssetCache {}),
-        guest: Mutex.new(Guest.new(move listener, app_socket(options))), running: Mutex.new(Map.new()), timers: Mutex.new(std.BTreeMap.new()),
+        guest: Mutex.new(Guest.new(move listener, app_socket(options), options)), running: Mutex.new(Map.new()), timers: Mutex.new(std.BTreeMap.new()),
         timer_wake: std.sync.Semaphore.new(0), jobs: std.sync.Channel.unbounded<Job>(), sockets: Mutex.new(Sockets.new()),
         ids: Atomic.new(1u64), peers: Mutex.new(Vec.new_linear<PeerConn>()), crons: Mutex.new(now_ms() / 60_000), options: options.clone()
     }
@@ -152,10 +153,12 @@ fn listen_on(addr: str) -> std.os.Fd needs { std.sys.Net } fails { Fail } {
     std.sys.Net.listen(a, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail failed("listen on $addr: ${e.kind}") }
 }
 
-fn node_options() -> Options needs { std.sys.Env } {
+fn node_options() -> Options needs { Runtime, std.sys.Env } {
     let internal = flag("--internal-listen", "127.0.0.1:8081")
     Options {
+        cytra: self_path(),
         id: flag("--node-id", "a"), data_dir: flag("--data-dir", ".cytra/node"), advertise: flag("--advertise", internal),
+        event_timeout_ms: var_ms("CYTRA_EVENT_TIMEOUT_MS", 30_000),
         ttl_ms: var_ms("CYTRA_TTL_MS", 10_000), idle_ms: var_ms("CYTRA_IDLE_EVICT_S", 60) * 1000,
     }
 }
@@ -208,9 +211,12 @@ fn list_cells(s3: S3) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.
     }
 }
 
-fn command() needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Threads, std.sys.Unix, std.sys.Env, std.sys.TlsRoots } fails { Fail } {
+fn command() needs { Runtime, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Threads, std.sys.Unix, std.sys.Env, std.sys.TlsRoots } fails { Fail } {
     let args = std.os.args()
     let what = if args.len() > 0 { args[0].clone() } else { "" }
+    if what == "sandbox" && args.len() == 4 {
+        return try { provide { std.mem.Arena } { serve_sandbox(args[1], args[2], std.num.parse_i64(args[3]) ?? 30_000)? } } catch { e => fail failed("sandbox: $e") }
+    }
     if what != "node" && what != "deploy" && what != "cells" { fail failed("usage: cytra node | deploy DIR | cells") }
     let s3 = open_bucket() catch { e => fail from_s3(e) }
     if what == "node" { return run_node(move s3, node_options())? }
@@ -221,7 +227,7 @@ fn command() needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, st
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live, Runtime } {
         match try command() {
             .Ok(_) => 0
             .Err(e) => { log("cytra: ${e.message}"); 1 }

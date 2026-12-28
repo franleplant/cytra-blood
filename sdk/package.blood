@@ -1,5 +1,9 @@
 Package {
     name: "cytra"
     version: "0.1.0"
-    caps: [.Clock, .Env, .Net, .Scheduler]
+    ffi: Ffi {
+        symbols: ["cytra_*"]
+        // The sandbox provides these when it loads the module.
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
 }

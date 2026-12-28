@@ -3,7 +3,9 @@
 Durable actors on nothing but an S3 bucket, written in [Blood](https://github.com/anomalyco/blood),
 for actors written in Blood. It is a rewrite of [Cytra](https://github.com/franleplant/cytra), a
 Rust port of the ideas of celld and workerd. There is no Rust in it: the node, the actor SDK, the
-local S3 server, the examples and the test harness are all Blood.
+local S3 server, the examples and the test harness are Blood. The one part in C is the core of the
+sandbox (`node/sandbox/`), in which every actor runs as WebAssembly, cut off from the machine and from
+the other actors.
 
 Every actor is a SQLite database. Nodes share only the bucket: a conditional write gives one node
 the ownership of an actor under a fencing epoch, and a write is acknowledged once its pages are in
@@ -15,12 +17,15 @@ This is an experiment on a pre-alpha language, not something to run a business o
 
 ## Try it
 
-You need Blood 0.0.25 (it breaks with every release, so the version matters) and clang 16 or later.
+You need Blood 0.0.25 (it breaks with every release, so the version matters), clang 16 or later with
+`wasm-ld`, and, where you run `cytra deploy`, clang and `wasm2c` 1.0.34 from
+[wabt](https://github.com/WebAssembly/wabt/releases/tag/1.0.34) (`apt install wabt` on Ubuntu 24.04).
+Nodes need none of these. All of this was tested on Linux only.
 
 ```sh
 blood build cytra_node.main --release -o bin/cytra
 blood build local_s3.main --release -o bin/local_s3
-blood build counter.main --release -o bin/counter
+BLOOD_CPU=-mno-simd128 blood build counter.event --release --target wasm32-unknown-unknown --emit cdylib -o bin/counter.wasm
 
 export CYTRA_BUCKET=s3://demo CYTRA_ENDPOINT=http://127.0.0.1:9000
 export AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local
@@ -56,7 +61,7 @@ network.
 
 ## Writing actors
 
-An application is an ordinary Blood program. It gets events and answers them; the SDK
+An application is a Blood program, built as a WebAssembly module. It gets events and answers them; the SDK
 (the package `cytra`, in `sdk/`) gives it storage, SQL, alarms, WebSockets, queues, workflows, KV,
 D1, R2 and calls to other actors.
 
@@ -82,10 +87,9 @@ They have the routes of the examples of the same name in the Rust version.
 
 ## How it works
 
-- **The application is a separate native process.** The Rust version runs WebAssembly in wasmtime,
-  which is Rust, so it could not stay. The node talks to the program over a Unix socket, one
-  connection per event that runs. This isolates crashes, not hostile code: run only programs that
-  you trust.
+- **Every actor has a sandbox.** The Rust version runs WebAssembly in wasmtime, which is Rust, so it
+  could not stay. Here `wasm2c` turns the module into C whose memory accesses and indirect calls cannot
+  leave the module, and clang compiles that. See [the sandbox](#the-sandbox).
 - **One thread per connection.** Blood has blocking sockets and threads, and that is all this uses.
 - **Its own segment format.** After each commit the node reads the changed pages from the SQLite
   WAL and uploads them, LZ4-compressed, as `cells/<cell>/e<epoch>/s<to>-<from>`. Commits that arrive
@@ -101,10 +105,38 @@ They have the routes of the examples of the same name in the Rust version.
 | `s3/` | `local_s3`, an S3 server for local use |
 | `bench/` | the checks and measurements, which run either version |
 
+## The sandbox
+
+`cytra deploy` translates the module and uploads the result. Each node runs it in a second process,
+which gets none of the node's environment and talks to it over a Unix socket. In that process every
+resident actor has an instance of the module to itself. A request, a cron trigger, a queue batch and a
+workflow run each see a new one.
+
+- An instance has its own memory, at most 128 MiB. It cannot reach any other, nor make a system call.
+  Its only way out is the host calls that the SDK makes, and the node checks and answers those.
+- An event may run for 30 seconds (`CYTRA_EVENT_TIMEOUT_MS`), calls included.
+- An instance that crashes or runs for too long is dropped, and its event fails. The other actors
+  notice nothing.
+
+`bench check sandbox` deploys [a hostile application](bench/hostile/hostile.c) that tries to break these
+rules. What the sandbox does not do:
+
+- There is one wall. The process has the rights of the user who started the node, so a fault in
+  wasm2c, clang or `node/sandbox/` that lets an actor out lets it out all the way. Nobody has audited
+  how these parts are put together.
+- `cytra deploy` reads the module with wasm2c and clang, on the machine where you run it. For a
+  stranger's module, run it in a container.
+- An actor can keep the node busy with a slow SQL statement, which has no time limit, and can `fetch`
+  from any address that the node can reach, also on a private network.
+- All actors of a deployment share its KV, D1 and R2 bindings and may call each other.
+
 ## Checks
 
 ```sh
-for p in queues_workflows assets_d1 chat bench; do blood build $p.main --release -o bin/$p; done
+for p in counter chat assets_d1 queues_workflows; do
+  BLOOD_CPU=-mno-simd128 blood build $p.event --release --target wasm32-unknown-unknown --emit cdylib -o bin/$p.wasm
+done
+blood build bench.main --release -o bin/bench
 bin/bench check
 bin/bench check tls    # https, with good and bad certificates; needs the openssl program
 ```
