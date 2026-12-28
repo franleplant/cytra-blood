@@ -1,0 +1,186 @@
+/// A queue is one cell. The timer wakes it when a batch is due; a worker then leases a batch,
+/// hands it to the application without holding the cell, and settles it. A lease that is never
+/// settled runs out, and its messages are delivered again.
+namespace cytra_node
+
+/// Adds messages: `count`, then an id, a time, a delay in milliseconds and a body for each.
+const QUEUE_ADD: u8 = 101
+/// Leases a batch if one is due: empty, or a lease and an `EV_QUEUE` event.
+const QUEUE_TAKE: u8 = 102
+/// Settles a lease: `count`, then an id, a tag (0 delete, 1 retry) and a delay for each.
+const QUEUE_SETTLE: u8 = 103
+/// How long a lease outlives the longest event.
+const LEASE_MARGIN_MS: i64 = 5_000
+const LEASE_MS: i64 = 30_000 + LEASE_MARGIN_MS
+
+fn queue_schema(mut b: Body) needs { std.sys.Fs } fails { Fail } {
+    exec(mut b, "CREATE TABLE IF NOT EXISTS _cytra_queue(seq INTEGER PRIMARY KEY, id TEXT NOT NULL, at_ms INTEGER NOT NULL, body BLOB NOT NULL, attempts INTEGER NOT NULL, visible_ms INTEGER NOT NULL, lease INTEGER)")?
+}
+
+fn queue_event(mut b: Body, app: Facts, code: u8, mut r: cytra.wire.Reader, args: [u8], now: i64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+    queue_schema(mut b)?
+    let out = std.bytes.Bytes.new()
+    match code {
+        QUEUE_ADD => queue_add(mut b, mut r, args)?
+        QUEUE_TAKE => if app.consumer is .Some(c) { queue_take(mut b, c, now, mut out)? }
+        QUEUE_SETTLE => queue_settle(mut b, mut r, args, now)?
+        WAKE => {}
+        _ => fail malformed()
+    }
+    let next = match app.consumer { .Some(c) => next_batch(mut b, c, now)?, .None => Option<i64>.None }
+    if next != b.alarm.at { set_alarm(mut b, next)? }
+    if code == WAKE { alarm_answer(next) } else { out }
+}
+
+fn queue_add(mut b: Body, mut r: cytra.wire.Reader, args: [u8]) needs { std.sys.Fs } fails { Fail } {
+    for _i in 0..r.u32(args) catch { _ => fail malformed() } {
+        let (id, at, delay, body) = try { (r.str(args)?, r.i64(args)?, r.i64(args)?, r.span(args)?) } catch { _ => fail malformed() }
+        let _ = run(mut b, "INSERT INTO _cytra_queue(id, at_ms, body, attempts, visible_ms) VALUES (?, ?, ?, 0, ?)",
+            [bsqlite.OwnedVal.text(id), .Int(at), bsqlite.OwnedVal.blob(body), .Int(at + delay)])?
+    }
+}
+
+struct InFlight { leases: i64, expires: Option<i64> }
+fn in_flight(mut b: Body, now: i64) -> InFlight needs { std.sys.Fs } fails { Fail } {
+    let got = query(mut b, "SELECT count(DISTINCT lease), min(visible_ms) FROM _cytra_queue WHERE lease IS NOT NULL AND visible_ms > ?", [.Int(now)])?
+    InFlight { leases: int_at(got, 0) ?? 0, expires: int_at(got, 1) }
+}
+
+/// When the next batch is due: as soon as one is full, or once its oldest message has waited.
+fn next_batch(mut b: Body, c: Consumer, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Fail } {
+    let visible = int_at(query(mut b, "SELECT count(*) FROM _cytra_queue WHERE visible_ms <= ?", [.Int(now)])?, 0) ?? 0
+    let due = if visible >= c.max_batch_size.to_i64() { Option.Some(now) } else {
+        match int_at(query(mut b, "SELECT min(visible_ms) FROM _cytra_queue", [])?, 0) {
+            .Some(t) => Option.Some(t + c.max_batch_timeout.to_i64() * 1000)
+            .None => Option<i64>.None
+        }
+    }
+    let busy = in_flight(mut b, now)?
+    if due is .Some(d) && busy.leases >= c.max_concurrency.to_i64() && busy.expires is .Some(e) { return .Some(std.num.max(d, e)) }
+    due
+}
+
+fn queue_take(mut b: Body, c: Consumer, now: i64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Fail } {
+    let got = query(mut b, "SELECT count(*), min(visible_ms) FROM _cytra_queue WHERE visible_ms <= ?", [.Int(now)])?
+    let .Some(oldest) = int_at(got, 1) else { return }
+    let full = (int_at(got, 0) ?? 0) >= c.max_batch_size.to_i64()
+    if !full && oldest + c.max_batch_timeout.to_i64() * 1000 > now { return }
+    if in_flight(mut b, now)?.leases >= c.max_concurrency.to_i64() { return }
+    let rows = query(mut b, "SELECT seq, id, at_ms, body, attempts FROM _cytra_queue WHERE visible_ms <= ? ORDER BY seq LIMIT ?", [.Int(now), .Int(c.max_batch_size.to_i64())])?
+    let lease = (int_at(query(mut b, "SELECT coalesce(max(lease), 0) FROM _cytra_queue", [])?, 0) ?? 0) + 1
+    // Leases stay distinct when an earlier one left no row behind.
+    lease = std.num.max(lease, now * 1000)
+    cytra.wire.put_i64(mut out, lease)
+    cytra.wire.put_str(mut out, c.queue)
+    out.push_u32_le(rows.len().to_u32())
+    for row in rows.rows {
+        let attempts = (row.vals[4].as_i64() ?? 0) + 1
+        cytra.wire.put_str(mut out, row.vals[1].as_str() ?? "")
+        cytra.wire.put_i64(mut out, row.vals[2].as_i64() ?? 0)
+        cytra.wire.put_bytes(mut out, blob_of(row.vals[3]).view_of())
+        out.push_u64_le(attempts.to_u64())
+        let _ = run(mut b, "UPDATE _cytra_queue SET attempts = ?, lease = ?, visible_ms = ? WHERE seq = ?",
+            [.Int(attempts), .Int(lease), .Int(now + LEASE_MS), .Int(row.vals[0].as_i64() ?? 0)])?
+    }
+}
+
+fn queue_settle(mut b: Body, mut r: cytra.wire.Reader, args: [u8], now: i64) needs { std.sys.Fs } fails { Fail } {
+    let lease = r.i64(args) catch { _ => fail malformed() }
+    for _i in 0..r.u32(args) catch { _ => fail malformed() } {
+        let (id, retry, delay) = try { (r.str(args)?, r.bool(args)?, r.i64(args)?) } catch { _ => fail malformed() }
+        let _ = if retry {
+            run(mut b, "UPDATE _cytra_queue SET lease = NULL, visible_ms = ? WHERE id = ? AND lease = ?", [.Int(now + delay), bsqlite.OwnedVal.text(id), .Int(lease)])?
+        } else {
+            run(mut b, "DELETE FROM _cytra_queue WHERE id = ? AND lease = ?", [bsqlite.OwnedVal.text(id), .Int(lease)])?
+        }
+    }
+}
+
+/// Encodes one message for `QUEUE_ADD`.
+fn put_message(mut b: std.bytes.Bytes, now: i64, delay_ms: i64, body: [u8]) needs { std.sys.Random } {
+    cytra.wire.put_str(mut b, random_id())
+    cytra.wire.put_i64(mut b, now)
+    cytra.wire.put_i64(mut b, delay_ms)
+    cytra.wire.put_bytes(mut b, body)
+}
+
+struct Taken { id: str, body: std.bytes.Bytes, attempts: u64 }
+
+/// Runs one batch of a queue, if one is due.
+fn Node.run_batch(n: Node, key: str) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let none = std.bytes.Bytes.new()
+    let taken = n.invoke(key, QUEUE_TAKE, none.view_of(), [])?
+    // The next batch may be due already: another worker takes it.
+    if taken.len() == 0 { return }
+    let r = cytra.wire.Reader {}
+    let v = taken.view_of()
+    let lease = r.i64(v) catch { _ => fail malformed() }
+    let event = v[r.at..v.len()]
+    let (queue, messages) = decode_batch(mut r, v) catch { _ => fail malformed() }
+    let ctx = Ctx {}
+    let answer = try n.run_app(mut ctx, cytra.op.EV_QUEUE, event)
+    let settle = std.bytes.Bytes.new()
+    cytra.wire.put_i64(mut settle, lease)
+    settle.push_u32_le(messages.len().to_u32())
+    let consumer = Mutex.with(n.app, { a => a.facts_for("queue", queue).consumer })
+    let limit = match consumer { .Some(c) => c.max_retries, .None => 3 }
+    let retry_ms = match consumer { .Some(c) => c.retry_delay.to_i64() * 1000, .None => 0 }
+    let dead = std.bytes.Bytes.new()
+    let dead_count: u32 = 0
+    let given: Map<str, i64> = Map.new()
+    match answer {
+        .Ok(b) => decode_settled(b.view_of(), retry_ms, mut given) catch { _ => fail malformed() }
+        .Err(e) => log("batch of $queue failed: ${e.message}")
+    }
+    for m in messages {
+        // Negative: acknowledged. Otherwise the delay before the next attempt.
+        let delay = given.get_cloned(m.id) ?? retry_ms
+        cytra.wire.put_str(mut settle, m.id)
+        let exhausted = delay >= 0 && m.attempts > limit
+        if exhausted { put_message(mut dead, now_ms(), 0, m.body.view_of()); dead_count += 1 }
+        cytra.wire.put_bool(mut settle, delay >= 0 && !exhausted)
+        cytra.wire.put_i64(mut settle, std.num.max(delay, 0))
+    }
+    let letters = match consumer { .Some(c) => c.dead_letter_queue.clone(), .None => "" }
+    if dead_count > 0 {
+        if letters == "" { log("$queue: dropped $dead_count messages after too many attempts") } else {
+            // Durable there before it is deleted here.
+            let all = std.bytes.Bytes.new()
+            all.push_u32_le(dead_count)
+            all.push_bytes(dead.view_of())
+            let _ = n.invoke("queue/$letters", QUEUE_ADD, all.view_of(), [])?
+        }
+    }
+    let _ = n.invoke(key, QUEUE_SETTLE, settle.view_of(), [])?
+}
+
+fn decode_batch(mut r: cytra.wire.Reader, v: [u8]) -> (str, Vec<Taken>) fails { cytra.wire.Malformed } {
+    let queue = r.str(v)?
+    let out: Vec<Taken> = []
+    for _i in 0..r.u32(v)? {
+        let id = r.str(v)?
+        let _ = r.i64(v)?
+        let body = r.bytes(v)?
+        out.push(Taken { id, body, attempts: r.u64(v)? })
+    }
+    (queue, out)
+}
+
+/// The application's answer to a batch; see `cytra.settle`.
+fn decode_settled(v: [u8], retry_ms: i64, mut out: Map<str, i64>) fails { cytra.wire.Malformed } {
+    let r = cytra.wire.Reader {}
+    let failed = r.bool(v)?
+    if failed { let _ = r.str(v)? }
+    for _i in 0..r.u32(v)? {
+        let id = r.str(v)?
+        let delay = match r.byte(v)? {
+            1 => -1i64
+            2 => {
+                let s = r.u64(v)?
+                if s == std.u64.MAX { retry_ms } else { s.to_i64() * 1000 }
+            }
+            _ => if failed { retry_ms } else { -1i64 }
+        }
+        out.insert(id, delay)
+    }
+}

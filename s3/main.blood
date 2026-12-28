@@ -142,7 +142,7 @@ fn handle(s: Store, q: web.Request) -> (web.Response, u64) needs { std.sys.Fs, s
     }
 }
 
-fn serve_conn(s: Store, mut c: web.Conn) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { web.Error } {
+fn serve_conn(s: Store, mut c: web.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { web.Error } {
     while true {
         let got = c.read_request() catch { web.Error.Closed => return, _ => ? }
         let (r, length) = handle(s, got.msg) catch { e => (error_response(e), 0u64) }
@@ -151,7 +151,7 @@ fn serve_conn(s: Store, mut c: web.Conn) needs { std.sys.Net, std.sys.Fs, std.sy
     }
 }
 
-fn client_main(move a: Client) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn client_main(move a: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     let Client { store, fd } = move a
     let c = web.Conn.new(move fd)
     Shared.with(store, { s => serve_conn(s, mut c) ?? () })

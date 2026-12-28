@@ -28,6 +28,8 @@ pub struct Slot {
     gate: std.sync.Semaphore
     /// Held by the thread that uploads the cell's pending changes.
     upload: std.sync.Semaphore
+    /// Held while messages go out to WebSocket clients, to keep their order.
+    out: std.sync.Semaphore
     body: Mutex<Body>
     proof: Mutex<Proof>
 }
@@ -48,13 +50,22 @@ pub struct Body {
     /// The last transaction captured from the WAL.
     txid: u64 = 0
     in_txn: bool = false
-    wake_at: Option<i64> = .None
-    used_ms: i64 = 0
+    alarm: Alarm = Alarm {}
+    /// The alarm as of the last commit.
+    saved: Alarm = Alarm {}
+    /// The deployment whose D1 migrations were checked.
+    migrated: str = ""
     /// Messages for WebSocket clients, held until the event commits.
     sends: Vec<Outgoing> = []
 }
 
 pub fn Body.new() -> Body { Body { db: Vec.new_linear<bsqlite.Database>(), wal: Vec.new_linear<std.os.Fd>() } }
+
+@derive(Copy) pub struct Alarm {
+    at: Option<i64> = .None
+    /// Its handler runs now. The row stays until the handler is done, so that a crash repeats it.
+    running: bool = false
+}
 
 /// What the cell still has to make durable, and what it has.
 pub struct Proof {
@@ -69,22 +80,26 @@ pub struct Proof {
     /// The cell's wake hint: what it should be, and what the bucket holds.
     wake_at: Option<i64> = .None
     hinted: Option<i64> = .None
-    sends: Vec<Outgoing> = []
+    /// Messages for WebSocket clients, each with the transaction it has to wait for.
+    sends: Vec<(u64, Outgoing)> = []
 }
 
-/// A message for a WebSocket held by some node.
-pub struct Outgoing { conn: str, body: OutBody }
+/// A message for a WebSocket, from a cell. The connection's id names the node that holds it.
+pub struct Outgoing { conn: str, cell: str, body: OutBody }
 pub enum OutBody { Message(cytra.Message), Close { code: u16, reason: str } }
 
 /// Which cells are resident, and where.
 pub struct Registry {
     slots: Map<str, u64> = Map.new()
     free: Vec<u64> = []
+    /// How many events use the slot, and when it was last used.
     pins: Vec<u32> = []
+    used: Vec<i64> = []
+    keys: Vec<str> = []
     /// Cells this node still owns whose database file is on disk, complete.
     parked: Map<str, Parked> = Map.new()
 }
-pub struct Parked { own: str, epoch: u64, txid: u64, segments: u64, hinted: Option<i64> }
+pub struct Parked { own: str, epoch: u64, txid: u64, segments: u64 }
 
 pub struct Node {
     options: Options
@@ -99,25 +114,38 @@ pub struct Node {
     lease_until: Atomic<i64>
     peer_key: str
     app: Mutex<App>
+    /// Bodies of assets by digest, and their total size.
+    assets: Mutex<AssetCache>
     guest: Mutex<Guest>
     running: Mutex<Map<u64, i64>>
     timers: Mutex<std.BTreeMap<str, ()>>
     timer_wake: std.sync.Semaphore
     jobs: std.sync.Channel<Job>
-    sockets: Mutex<Map<str, Shared<ClientSocket>>>
+    sockets: Mutex<Sockets>
     ids: Atomic<u64>
-    stopping: Atomic<bool>
     peers: Mutex<Vec<PeerConn>>
+    crons: Mutex<i64>
 }
 
+/// An idle connection to a peer's internal listener.
+pub linear struct PeerConn { addr: str, conn: web.Conn }
+
 /// The current deployment.
-pub struct App { deployment: Deployment, assets: Map<str, u64> }
+pub struct App {
+    deployment: Deployment = Deployment {}
+    assets: Map<str, u64> = Map.new()
+    redirects: Vec<Redirect> = []
+    headers: Vec<HeaderRule> = []
+}
 
 pub enum Job {
     /// Run the due work of a cell.
     Wake(str)
-    Deliver(Outgoing)
+    /// Tell the cell about WebSockets whose node is gone.
+    CheckSockets(str)
     Snapshot(str)
+    /// Follow the hint that a cell has work due at a time.
+    Sweep { key: str, at: i64 }
     Cron { cron: str, at_ms: i64 }
 }
 
@@ -159,11 +187,3 @@ pub fn dec(s: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Placeholders until the modules that define them are in place.
-pub linear struct ClientSocket { fd: std.os.Fd }
-pub linear struct PeerConn { addr: str, conn: web.Conn }
-pub linear struct Guest { idle: Vec<cytra.Link> }
-pub fn Node.deliver(n: Node, o: Outgoing) {}
-pub fn Node.enqueue(n: Node, j: Job) {}
-pub fn Node.arm(n: Node, key: str, at: i64) {}
-fn read_wake(mut b: Body) -> Option<i64> fails { Fail } { .None }

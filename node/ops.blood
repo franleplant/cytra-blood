@@ -1,0 +1,228 @@
+/// The host calls of the application process.
+namespace cytra_node
+
+fn Ctx.cell(ctx: Ctx) -> u64 fails { Fail } {
+    let .Some(i) = ctx.slot else { fail failed("storage belongs to actors") }
+    i
+}
+
+fn Node.host_call(n: Node, mut ctx: Ctx, code: u8, args: [u8], event: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    match code {
+        cytra.op.GET | cytra.op.PUT | cytra.op.DELETE | cytra.op.LIST | cytra.op.SQL | cytra.op.SET_ALARM | cytra.op.GET_ALARM | cytra.op.DELETE_ALARM => {
+            Mutex.with(n.slots[ctx.cell()?].body, { mut b => storage_call(mut b, code, args)? })
+        }
+        cytra.op.WS_ACCEPT | cytra.op.WS_SEND | cytra.op.WS_CLOSE | cytra.op.WS_ATTACH | cytra.op.WS_GET | cytra.op.WS_LIST => {
+            let i = ctx.cell()?
+            if code == cytra.op.WS_ACCEPT {
+                let id = upgrade_id(event)?
+                if ctx.accepted { fail failed("the upgrade is already accepted") }
+                ctx.accepted = true
+                Mutex.with(n.slots[i].body, { mut b => accept_socket(mut b, id, args)? })
+                return cytra.owned(id)
+            }
+            Mutex.with(n.slots[i].body, { mut b => socket_call(mut b, ctx.key, code, args)? })
+        }
+        cytra.op.STEP_BEGIN | cytra.op.STEP_DONE | cytra.op.STEP_FAILED | cytra.op.STEP_SLEEP | cytra.op.STEP_WAIT => n.step_call(mut ctx, code, args)?
+        cytra.op.VAR => n.variable(args)?
+        cytra.op.LOG => {
+            let r = cytra.wire.Reader {}
+            log(r.str(args) catch { _ => fail malformed() })
+            cytra.done()
+        }
+        _ => {
+            n.leave(ctx)?
+            n.outer_call(ctx, code, args)?
+        }
+    }
+}
+
+fn storage_call(mut b: Body, code: u8, args: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+    let r = cytra.wire.Reader {}
+    let out = std.bytes.Bytes.new()
+    match code {
+        cytra.op.GET => cytra.wire.put_opt_bytes(mut out, get_kv(mut b, r.str(args) catch { _ => fail malformed() })?)
+        cytra.op.PUT => {
+            let key = r.str(args) catch { _ => fail malformed() }
+            put_kv(mut b, key, r.span(args) catch { _ => fail malformed() })?
+        }
+        cytra.op.DELETE => cytra.wire.put_bool(mut out, delete_kv(mut b, r.str(args) catch { _ => fail malformed() })?)
+        cytra.op.LIST => {
+            let (prefix, limit) = try { (r.str(args)?, r.u64(args)?) } catch { _ => fail malformed() }
+            let got = list_kv(mut b, "k, v", prefix, limit)?
+            out.push_u32_le(got.len().to_u32())
+            for row in got.rows {
+                cytra.wire.put_str(mut out, row.vals[0].as_str() ?? "")
+                cytra.wire.put_bytes(mut out, blob_of(row.vals[1]).view_of())
+            }
+        }
+        cytra.op.SQL => {
+            let text = r.str(args) catch { _ => fail malformed() }
+            let params = cytra.codec.get_values(mut r, args) catch { _ => fail malformed() }
+            cytra.codec.put_rows(mut out, user_sql(mut b, text, params)?)
+        }
+        cytra.op.SET_ALARM => set_alarm(mut b, .Some(r.i64(args) catch { _ => fail malformed() }))?
+        // While its handler runs, the alarm that fired counts as gone.
+        cytra.op.GET_ALARM => if !b.alarm.running { return alarm_answer(b.alarm.at) }
+        _ => set_alarm(mut b, .None)?
+    }
+    out
+}
+
+fn Node.variable(n: Node, args: [u8]) -> std.bytes.Bytes fails { Fail } {
+    let r = cytra.wire.Reader {}
+    let name = r.str(args) catch { _ => fail malformed() }
+    let value = if name == "CYTRA_NODE_ID" { Option.Some(n.options.id.clone()) } else {
+        Mutex.with(n.app, { a => a.deployment.config.vars.get_cloned(name) })
+    }
+    let out = std.bytes.Bytes.new()
+    match value {
+        .Some(v) => { out.push_byte(1); cytra.wire.put_str(mut out, v) }
+        .None => out.push_byte(0)
+    }
+    out
+}
+
+/// What a binding of the deployment names.
+fn Node.bound(n: Node, code: u8, binding: str) -> str fails { Fail } {
+    let found = Mutex.with(n.app, { a =>
+        let c: view Config = a.deployment.config
+        let out: Option<str> = .None
+        match code {
+            cytra.op.KV_GET | cytra.op.KV_PUT | cytra.op.KV_DELETE | cytra.op.KV_LIST => for x in c.kv_namespaces { if x.binding == binding { out = .Some("kv/${x.id}") } }
+            cytra.op.R2_GET | cytra.op.R2_PUT | cytra.op.R2_DELETE | cytra.op.R2_LIST => for x in c.r2_buckets { if x.binding == binding { out = .Some("r2/${x.bucket_name}/") } }
+            cytra.op.D1_BATCH | cytra.op.D1_EXEC => for x in c.d1_databases { if x.binding == binding { out = .Some("d1/${x.database_name}") } }
+            _ => for x in c.workflows { if x.binding == binding { out = .Some("workflow/${x.name}/") } }
+        }
+        out
+    })
+    let .Some(name) = found else { fail failed("no binding named $binding") }
+    name
+}
+
+/// The calls that leave the cell.
+fn Node.outer_call(n: Node, ctx: Ctx, code: u8, args: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let r = cytra.wire.Reader {}
+    match code {
+        cytra.op.ACTOR_FETCH | cytra.op.ACTOR_CALL => {
+            let (class, name) = try { (r.str(args)?, r.str(args)?) } catch { _ => fail malformed() }
+            if class == "" || class.contains("/") { fail failed("bad actor class") }
+            let event = if code == cytra.op.ACTOR_FETCH { cytra.op.EV_FETCH } else { cytra.op.EV_CALL }
+            n.invoke(actor_key(class, name), event, args[r.at..args.len()], ctx.chain)?
+        }
+        cytra.op.HTTP => outbound(args)?
+        cytra.op.ASSETS => {
+            let _binding = r.str(args) catch { _ => fail malformed() }
+            let q = cytra.codec.get_request(mut r, args) catch { _ => fail malformed() }
+            cytra.reply(n.asset(q, false)? ?? cytra.Response.not_found())
+        }
+        cytra.op.QUEUE_SEND => n.queue_send(ctx, args)?
+        _ => {
+            let target = n.bound(code, r.str(args) catch { _ => fail malformed() })?
+            let rest = args[r.at..args.len()]
+            match code {
+                cytra.op.R2_GET | cytra.op.R2_PUT | cytra.op.R2_DELETE | cytra.op.R2_LIST => n.r2_call(target, code, rest)?
+                cytra.op.WF_CREATE | cytra.op.WF_STATUS | cytra.op.WF_CONTROL | cytra.op.WF_EVENT => {
+                    let id = r.str(args) catch { _ => fail malformed() }
+                    if id == "" && code == cytra.op.WF_CREATE { id = random_id() }
+                    if !valid_id(id) { fail failed("a workflow instance id is 1-100 characters of [A-Za-z0-9_-]") }
+                    let out = n.invoke("$target$id", code, args[r.at..args.len()], ctx.chain)?
+                    if code == cytra.op.WF_CREATE { cytra.owned(id) } else { out }
+                }
+                _ => n.invoke(target, code, rest, ctx.chain)?
+            }
+        }
+    }
+}
+
+fn valid_id(id: str) -> bool {
+    for i in 0..id.len() { if !(is_word(id.byte(i)) && id.byte(i) < 128) && id.byte(i) != '-' { return false } }
+    id.len() > 0 && id.len() <= 100
+}
+pub fn random_id() -> str needs { std.sys.Random } { 
+    // It fails only until the system's generator is ready.
+    while true {
+        if (try std.sys.Random.bytes(16)) is .Ok(b) { return web.hex(b.view_of()) }
+        pause(1)
+    }
+    ""
+ }
+
+fn Node.queue_send(n: Node, ctx: Ctx, args: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let r = cytra.wire.Reader {}
+    let binding = r.str(args) catch { _ => fail malformed() }
+    let producer = Mutex.with(n.app, { a =>
+        let out: Option<Producer> = .None
+        for p in a.deployment.config.queues.producers { if p.binding == binding { out = .Some(p.clone()) } }
+        out
+    })
+    let .Some(p) = producer else { fail failed("no binding named $binding") }
+    let (delay, count) = try { (r.u64(args)?, r.u32(args)?) } catch { _ => fail malformed() }
+    let ms = std.num.min(if delay == std.u64.MAX { p.delivery_delay } else { delay }, 43_200).to_i64() * 1000
+    let b = std.bytes.Bytes.with_capacity(args.len() + count * 64)
+    b.push_u32_le(count.to_u32())
+    let now = now_ms()
+    for _i in 0..count { put_message(mut b, now, ms, r.span(args) catch { _ => fail malformed() }) }
+    n.invoke("queue/${p.queue}", QUEUE_ADD, b.view_of(), ctx.chain)?
+}
+
+/// A bucket binding is a prefix of the fleet's own bucket.
+fn Node.r2_call(n: Node, prefix: str, code: u8, args: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+    let r = cytra.wire.Reader {}
+    let key = "$prefix${r.str(args) catch { _ => fail malformed() }}"
+    let out = std.bytes.Bytes.new()
+    match code {
+        cytra.op.R2_GET => {
+            let got = n.s3.get(key) catch { e => fail from_s3(e) }
+            cytra.wire.put_opt_bytes(mut out, match got { .Some(b) => .Some(b.body.clone()), .None => Option<std.bytes.Bytes>.None })
+        }
+        cytra.op.R2_PUT => { let body = r.bytes(args) catch { _ => fail malformed() }; let _ = n.s3.put(key, body, .Always) catch { e => fail from_s3(e) } }
+        cytra.op.R2_DELETE => n.s3.delete(key) catch { e => fail from_s3(e) }
+        _ => {
+            let limit = r.u64(args) catch { _ => fail malformed() }
+            let keys = n.s3.list(key, limit) catch { e => fail from_s3(e) }
+            let names: Vec<str> = []
+            for k in keys { names.push(k[prefix.len()..k.len()].clone()) }
+            cytra.wire.put_strs(mut out, names)
+        }
+    }
+    out
+}
+
+/// A request to somewhere else. Only `http://` so far.
+fn outbound(args: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let r = cytra.wire.Reader {}
+    let timeout = r.u64(args) catch { _ => fail malformed() }
+    let q = cytra.codec.get_request(mut r, args) catch { _ => fail malformed() }
+    if !q.url.starts_with("http://") { fail failed("fetch: only http:// URLs are supported") }
+    let rest = q.url[7..q.url.len()].clone()
+    let slash = rest.find("/") ?? rest.find("?") ?? rest.len()
+    let host = rest[0..slash].clone()
+    let path = rest[slash..rest.len()].clone()
+    if !path.starts_with("/") { path = "/$path" }
+    let addr = resolve(host) catch { e => fail failed("fetch: $e") }
+    let limit = if timeout == 0 { 25_000 } else { timeout }
+    let deadline = std.sys.Clock.now() + limit * 1_000_000
+    let late = Fail { status: 504, message: "fetch: no complete response within $limit ms", kind: .FetchTimeout }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: (limit / 1000).to_i64(), nsec: (limit % 1000 * 1_000_000).to_i64() })) catch { e => if e.kind is .TimedOut { fail late } else { fail failed("fetch: connect: ${e.kind}") } }
+    let c = web.Conn.new(move fd)
+    c.deadline_ns = deadline
+    let out = web.Request { method: q.method.clone(), url: path, body: q.body.clone() }
+    for h in q.headers { out.push_header(h.name, h.value) }
+    let got = try round_trip(mut c, host, out)
+    web.Conn.close(move c)
+    match got {
+        .Ok(x) => cytra.reply(to_app(x.msg))
+        .Err(e) => if e is .Timeout { fail late } else { fail failed("fetch: $e") }
+    }
+}
+
+pub fn to_app(r: web.Response) -> cytra.Response {
+    let out = cytra.Response { status: r.status, body: r.body.clone() }
+    for h in r.headers { out.headers.push(cytra.Header { name: h.name.clone(), value: h.value.clone() }) }
+    out
+}
+pub fn from_app(r: cytra.Response) -> web.Response {
+    let out = web.Response { status: r.status, body: r.body.clone() }
+    for h in r.headers { out.push_header(h.name, h.value) }
+    out
+}

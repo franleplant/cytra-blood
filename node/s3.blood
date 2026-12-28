@@ -106,7 +106,7 @@ fn S3.sign(s: S3, mut q: web.Request, path: str, query: str) needs { std.sys.Clo
 }
 
 /// Sends a request, once more on a new connection if a pooled one turned out to be closed.
-fn S3.send(s: S3, method: str, key: str, query: str, move body: std.bytes.Bytes, headers: Vec<web.Header>) -> web.Response needs { std.sys.Net, std.sys.Clock } fails { S3Error } {
+fn S3.send(s: S3, method: str, key: str, query: str, move body: std.bytes.Bytes, headers: Vec<web.Header>) -> web.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
     let path = "/${s.bucket}" 
     if key.len() > 0 { path.push("/"); path.push(encode_path(key)) }
     let q = web.Request { method: method.clone(), url: if query.len() > 0 { "$path?$query" } else { path.clone() }, headers: headers.clone(), body }
@@ -119,8 +119,9 @@ fn S3.send(s: S3, method: str, key: str, query: str, move body: std.bytes.Bytes,
     s.exchange(web.Conn.new(move fd), q)?
 }
 
-fn S3.exchange(s: S3, move conn: web.Conn, q: web.Request) -> Result<web.Response, S3Error> needs { std.sys.Net } {
+fn S3.exchange(s: S3, move conn: web.Conn, q: web.Request) -> Result<web.Response, S3Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let c = move conn
+    c.deadline_ns = std.sys.Clock.now() + 15_000_000_000
     match try round_trip(mut c, s.host, q) {
         .Ok(got) => {
             let web.Received { msg, close } = move got
@@ -134,7 +135,7 @@ fn S3.exchange(s: S3, move conn: web.Conn, q: web.Request) -> Result<web.Respons
     }
 }
 
-fn round_trip(mut c: web.Conn, host: str, q: web.Request) -> web.Received<web.Response> needs { std.sys.Net } fails { web.Error } {
+fn round_trip(mut c: web.Conn, host: str, q: web.Request) -> web.Received<web.Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { web.Error } {
     c.write_request(host, q)?
     c.read_response(q.method == "HEAD")?
 }
@@ -148,7 +149,7 @@ fn refused(r: web.Response) -> S3Error {
     S3Error.Status { status: r.status, body: r.body.to_str() ?? "" }
 }
 
-pub fn S3.get(s: S3, key: str) -> Option<Blob> needs { std.sys.Net, std.sys.Clock } fails { S3Error } {
+pub fn S3.get(s: S3, key: str) -> Option<Blob> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
     let r = s.send("GET", key, "", std.bytes.Bytes.new(), [])?
     if r.status == 404 { return .None }
     if r.status != 200 { fail refused(r) }
@@ -159,7 +160,7 @@ pub fn S3.get(s: S3, key: str) -> Option<Blob> needs { std.sys.Net, std.sys.Cloc
 
 /// Writes an object and returns its new version. After an ambiguous failure a conditional write
 /// may answer `Precondition` for its own earlier attempt: the caller compares what is stored.
-pub fn S3.put(s: S3, key: str, move body: std.bytes.Bytes, cond: PutIf) -> str needs { std.sys.Net, std.sys.Clock } fails { S3Error } {
+pub fn S3.put(s: S3, key: str, move body: std.bytes.Bytes, cond: PutIf) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
     let headers: Vec<web.Header> = match cond {
         .Always => []
         .Absent => [web.Header { name: "if-none-match", value: "*" }]
@@ -171,13 +172,13 @@ pub fn S3.put(s: S3, key: str, move body: std.bytes.Bytes, cond: PutIf) -> str n
     r.header("etag") ?? ""
 }
 
-pub fn S3.delete(s: S3, key: str) needs { std.sys.Net, std.sys.Clock } fails { S3Error } {
+pub fn S3.delete(s: S3, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
     let r = s.send("DELETE", key, "", std.bytes.Bytes.new(), [])?
     if r.status != 204 && r.status != 200 && r.status != 404 { fail refused(r) }
 }
 
 /// Every key with the prefix, in order, up to `limit`.
-pub fn S3.list(s: S3, prefix: str, limit: u64) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { S3Error } {
+pub fn S3.list(s: S3, prefix: str, limit: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
     let out: Vec<str> = []
     let token = ""
     while out.len() < limit {

@@ -45,6 +45,17 @@ namespace cytra_node
 @derive(std.Json) pub struct Asset { path: str, digest: str, size: u64, content_type: str }
 
 /// `deploy/current.json`.
-@derive(std.Json) pub struct Deployment { version: str, program: str, config: Config, assets: Vec<Asset> = [] }
+@derive(std.Json) pub struct Deployment {
+    version: str = ""
+    /// The digest of the program, a native executable.
+    program: str = ""
+    config: Config = Config {}
+    assets: Vec<Asset> = []
+    /// The text of the assets' `_redirects` and `_headers`.
+    redirects: str = ""
+    headers: str = ""
+    migrations: Vec<Migration> = []
+}
+@derive(std.Json) pub struct Migration { database: str, name: str, sql: str }
 
 pub fn parse_config(text: str) -> Config fails { std.json.Bad } { std.json.decode<Config>(text)? }

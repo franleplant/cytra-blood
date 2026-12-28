@@ -1,0 +1,345 @@
+/// Static assets: which file answers a path, redirects, header rules and entity tags. The rules
+/// are those of the Rust version, which follows Workers static assets.
+namespace cytra_node
+
+const ASSET_CACHE_BYTES: u64 = 67_108_864
+
+pub struct AssetCache { bodies: Map<str, std.bytes.Bytes> = Map.new(), total: u64 = 0 }
+
+/// A URL pattern. `*` captures anything as `:splat`; `:name` captures up to the next `/` in a
+/// path or `.` in a host.
+pub struct Pattern { host: str, path: str }
+pub struct Redirect { from: Pattern, to: str, status: u16 }
+pub struct HeaderRule { pattern: Pattern, ops: Vec<HeaderOp> }
+/// Without a value, the header is removed.
+pub struct HeaderOp { name: str, value: Option<str> }
+struct Capture { name: str, value: str }
+
+fn alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn name_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_word(s.byte(i)) && s.byte(i) < 128 { i += 1 }
+    i
+}
+
+/// Matches `s[j..]` against `p[i..]`, greedily and with backtracking.
+fn match_at(p: str, i: u64, s: str, j: u64, delimiter: u8, mut caps: Vec<Capture>) -> bool {
+    if i == p.len() { return j == s.len() }
+    let c = p.byte(i)
+    let splat = c == '*'
+    if splat || (c == ':' && i + 1 < p.len() && alpha(p.byte(i + 1))) {
+        let next = if splat { i + 1 } else { name_end(p, i + 1) }
+        let end = j
+        while end < s.len() && (splat || s.byte(end) != delimiter) { end += 1 }
+        let least = if splat { j } else { j + 1 }
+        let depth = caps.len()
+        while end >= least {
+            caps.push(Capture { name: if splat { "splat" } else { p[i + 1..next].clone() }, value: s[j..end].clone() })
+            if match_at(p, next, s, end, delimiter, mut caps) { return true }
+            while caps.len() > depth { let _ = try caps.pop() }
+            if end == 0 { return false }
+            end -= 1
+        }
+        return false
+    }
+    j < s.len() && s.byte(j) == c && match_at(p, i + 1, s, j + 1, delimiter, mut caps)
+}
+
+fn Pattern.match(p: Pattern, host: str, path: str) -> Option<Vec<Capture>> {
+    if path.len() > 16_384 || host.len() > 16_384 { return .None }
+    let caps: Vec<Capture> = []
+    if p.host != "" && !match_at(p.host, 0, host, 0, '.', mut caps) { return .None }
+    if match_at(p.path, 0, path, 0, '/', mut caps) { .Some(caps) } else { .None }
+}
+
+fn parse_pattern(s: str, hosts: bool) -> Pattern fails { Fail } {
+    let bad = failed("bad pattern $s: it must start with '/'${if hosts { " or 'https://'" } else { "" }} and hold no query")
+    if s.contains("?") || s.contains("#") { fail bad }
+    if s.starts_with("/") { return Pattern { host: "", path: s.clone() } }
+    if !hosts || !s.starts_with("https://") { fail bad }
+    let rest = s[8..s.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    if slash == 0 { fail bad }
+    Pattern { host: rest[0..slash].clone(), path: if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" } }
+}
+
+/// Percent-encodes what may not stand in a path.
+fn encode_path_part(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = c > ' ' && c < 127 && c != '"' && c != '#' && c != '%' && c != '<' && c != '>' && c != '?' && c != '\\' && c != '^' && c != '`' && c != '{' && c != '|' && c != '}'
+        if plain { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper(c.to_u64() / 16))
+            out.push_byte(std.enc.hex_digit_upper(c.to_u64() % 16))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Fills captures into `:name` places.
+fn substitute(template: str, caps: Vec<Capture>) -> str {
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < template.len() {
+        if template.byte(i) == ':' && i + 1 < template.len() && alpha(template.byte(i + 1)) {
+            let end = name_end(template, i + 1)
+            for c in caps {
+                if c.name.eq(template[i + 1..end]) {
+                    out.push(template[from..i])
+                    out.push(encode_path_part(c.value))
+                    from = end
+                    break
+                }
+            }
+            i = end
+        } else { i += 1 }
+    }
+    out.push(template[from..template.len()])
+    out
+}
+
+fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let plain = line.replace("\t", " ")
+    for w in plain.split(" ") { if w.len() > 0 { out.push(w.clone()) } }
+    out
+}
+
+pub fn parse_redirects(text: str) -> Vec<Redirect> fails { Fail } {
+    let out: Vec<Redirect> = []
+    for raw in text.split("\n") {
+        let line = raw.trim().clone()
+        if line.len() > 0 && !line.starts_with("#") {
+            let w = words(line)
+            if w.len() < 2 || w.len() > 3 { fail failed("_redirects: expected `<from> <to> [status]`: $line") }
+            let status: u64 = if w.len() == 3 { std.num.parse_u64(w[2]) ?? 0 } else { 302 }
+            match status { 200 | 301 | 302 | 303 | 307 | 308 => {}, _ => fail failed("_redirects: bad status: $line") }
+            let local = w[1].starts_with("/")
+            if !local && (status == 200 || !(w[1].starts_with("http://") || w[1].starts_with("https://"))) { fail failed("_redirects: bad destination: $line") }
+            out.push(Redirect { from: parse_pattern(w[0], false)?, to: w[1].clone(), status: status.to_u16() })
+        }
+    }
+    out
+}
+
+pub fn parse_headers(text: str) -> Vec<HeaderRule> fails { Fail } {
+    let out: Vec<HeaderRule> = []
+    for raw in text.split("\n") {
+        let line = raw.trim().clone()
+        if line.len() > 0 && !line.starts_with("#") {
+            if !raw.starts_with(" ") && !raw.starts_with("\t") {
+                out.push(HeaderRule { pattern: parse_pattern(line, true)?, ops: [] })
+            } else {
+                if out.len() == 0 { fail failed("_headers: a header line must follow a URL pattern: $line") }
+                let last = out.len() - 1
+                if line.starts_with("!") {
+                    out[last].ops.push(HeaderOp { name: header_name(line[1..line.len()])?, value: .None })
+                } else {
+                    let colon = line.find(":") catch { NotFound => fail failed("_headers: expected `Name: value`: $line") }
+                    out[last].ops.push(HeaderOp { name: header_name(line[0..colon])?, value: .Some(line[colon + 1..line.len()].trim().clone()) })
+                }
+            }
+        }
+    }
+    out
+}
+fn header_name(raw: str) -> str fails { Fail } {
+    let name = std.text.ascii_lower_str(raw.trim())
+    if name.len() == 0 || name.contains(" ") { fail failed("_headers: bad header name: $name") }
+    if name == "connection" || name == "content-length" || name == "transfer-encoding" { fail failed("_headers: a rule cannot change $name") }
+    name
+}
+
+fn apply_headers(rules: Vec<HeaderRule>, host: str, path: str, mut headers: Vec<cytra.Header>) {
+    let touched: Vec<str> = []
+    for rule in rules {
+        if rule.pattern.match(host, path) is .Some(caps) {
+            for op in rule.ops {
+                let first = !touched.contains(op.name)
+                if first { touched.push(op.name.clone()) }
+                if first || op.value is .None { headers = headers.filter { h => !web.header_eq(h.name, op.name) } }
+                if op.value is .Some(v) {
+                    let value = substitute(v, caps)
+                    let at: Option<u64> = .None
+                    for i in 0..headers.len() { if web.header_eq(headers[i].name, op.name) { at = .Some(i) } }
+                    if at is .Some(i) && op.name != "set-cookie" {
+                        headers[i].value.push(", ")
+                        headers[i].value.push(value)
+                    } else {
+                        headers.push(cytra.Header { name: op.name.clone(), value })
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum Found { File(str), Redirect(str), Nothing }
+
+/// Which file answers a path, with or without `.html` and `index.html`.
+fn App.resolve(a: App, handling: str, path: str) -> Found {
+    if handling == "none" { return if a.has(path) { .File(path.clone()) } else { .Nothing } }
+    // To `to` if `file` exists and `to` is not a file itself.
+    let tries: Vec<(str, str)> = []
+    if path.ends_with("/index") {
+        if a.has(path) { return .File(path.clone()) }
+        let base = path[0..path.len() - 6].clone()
+        tries = [("$path.html", "$base/"), ("$base.html", base.clone())]
+    } else if path.ends_with("/index.html") {
+        let base = path[0..path.len() - 11].clone()
+        tries = [(path.clone(), "$base/"), ("$base.html", base.clone())]
+    } else if path.ends_with("/") {
+        if a.has("${path}index.html") { return .File("${path}index.html") }
+        let base = path[0..path.len() - 1].clone()
+        tries = [("$base.html", base.clone())]
+    } else if path.ends_with(".html") {
+        let base = path[0..path.len() - 5].clone()
+        tries = [(path.clone(), base.clone()), ("$base/index.html", "$base/")]
+    }
+    for t in tries { if t.1 != "" && a.has(t.0) && !a.has(t.1) { return .Redirect(t.1.clone()) } }
+    if a.has(path) { return .File(path.clone()) }
+    if a.has("$path.html") { return .File("$path.html") }
+    if a.has("$path/index.html") && !a.has("$path/") { return .Redirect("$path/") }
+    .Nothing
+}
+fn App.has(a: App, path: str) -> bool { a.assets.contains(path) }
+
+fn App.fallback(a: App, handling: str, path: str) -> Option<(str, u16)> {
+    if handling == "single-page-application" { return if a.has("/index.html") { .Some(("/index.html", 200u16)) } else { .None } }
+    if handling != "404-page" { return .None }
+    let dir = path.clone()
+    while true {
+        let slash = dir.rfind("/") catch { NotFound => return .None }
+        dir = dir[0..slash].clone()
+        if a.has("$dir/404.html") { return .Some(("$dir/404.html", 404u16)) }
+        if dir == "" { return .None }
+    }
+    .None
+}
+
+enum Answer {
+    Pass
+    Reply(cytra.Response)
+    /// Serve the body with this digest.
+    Body { reply: cytra.Response, digest: str }
+}
+
+fn host_of(q: cytra.Request) -> str {
+    let h = q.header("host") ?? ""
+    let colon = h.rfind(":") ?? h.len()
+    std.text.ascii_lower_str(h[0..colon].clone()).clone()
+}
+
+fn keep_query(to: str, query: str) -> str { if query.len() <= 1 || to.contains("?") { to.clone() } else { "$to$query" } }
+
+fn App.answer(a: App, q: cytra.Request, public: bool) -> Answer {
+    let c: view Config = a.deployment.config
+    let .Some(cfg) = c.assets else { return .Pass }
+    if q.method != "GET" && q.method != "HEAD" {
+        return if public { .Pass } else { .Reply(cytra.Response { status: 405, headers: [cytra.Header { name: "allow", value: "GET, HEAD" }] }) }
+    }
+    let host = host_of(q)
+    let requested = web.decode(q.path())
+    let mark = q.url.find("?") ?? q.url.len()
+    let query = q.url[mark..q.url.len()].clone()
+    let lookup = requested.clone()
+    let rewritten = false
+    for r in a.redirects {
+        if r.from.match(host, requested) is .Some(caps) {
+            let to = substitute(r.to, caps)
+            if r.status != 200 {
+                if !r.to.starts_with("//") && r.to.starts_with("/") { while to.starts_with("//") { to = to[1..to.len()].clone() } }
+                return .Reply(cytra.Response { status: r.status, headers: [cytra.Header { name: "location", value: keep_query(to, query) }] })
+            }
+            lookup = web.decode(web.path_of(to))
+            rewritten = true
+            break
+        }
+    }
+    let (file, status) = match a.resolve(cfg.html_handling, lookup) {
+        .File(p) => (p, 200u16)
+        .Redirect(to) => return .Reply(cytra.Response { status: 307, headers: [cytra.Header { name: "location", value: "${encode_path_part(to)}$query" }] })
+        .Nothing => {
+            let navigation = web.header_eq(q.header("sec-fetch-mode") ?? "", "navigate")
+            let other = if !public || navigation || rewritten { a.fallback(cfg.not_found_handling, lookup) } else { Option<(str, u16)>.None }
+            match other {
+                .Some(x) => (x.0.clone(), x.1)
+                .None => return if public { .Pass } else { .Reply(cytra.Response.not_found()) }
+            }
+        }
+    }
+    let entry: view Asset = a.deployment.assets[a.assets.get_cloned(file) ?? 0]
+    let etag = "\"${entry.digest}\""
+    let r = cytra.Response { status, headers: [cytra.Header { name: "etag", value: etag.clone() }, cytra.Header { name: "cache-control", value: "public, max-age=0, must-revalidate" }] }
+    if entry.content_type != "" { r.headers.push(cytra.Header { name: "content-type", value: entry.content_type.clone() }) }
+    apply_headers(a.headers, host, requested, mut r.headers)
+    if status == 200 && q.header("if-none-match") is .Some(tags) {
+        for t in tags.split(",") {
+            let one = t.trim().clone()
+            if one == "*" || one == etag || one == "W/$etag" { r.status = 304; return .Reply(r) }
+        }
+    }
+    .Body { reply: r, digest: entry.digest.clone() }
+}
+
+/// The asset that answers a request; `None` when a public request is the application's to answer.
+pub fn Node.asset(n: Node, q: cytra.Request, public: bool) -> Option<cytra.Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+    match Mutex.with(n.app, { a => a.answer(q, public) }) {
+        .Pass => .None
+        .Reply(r) => .Some(r)
+        .Body { reply, digest } => {
+            if public || q.method == "GET" { reply.body = n.asset_body(digest)? }
+            .Some(reply)
+        }
+    }
+}
+
+fn Node.asset_body(n: Node, digest: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+    if Mutex.with(n.assets, { c => c.bodies.get_cloned(digest) }) is .Some(b) { return b }
+    let .Some(got) = n.s3.get("deploy-assets/$digest") catch { e => fail from_s3(e) } else { fail unavailable("asset $digest is missing from the bucket") }
+    Mutex.with(n.assets, { mut c =>
+        if c.total + got.body.len() > ASSET_CACHE_BYTES { c.bodies.clear(); c.total = 0 }
+        c.total += got.body.len()
+        c.bodies.insert(digest.clone(), got.body.clone())
+    })
+    got.body.clone()
+}
+
+pub fn content_type(path: str) -> str {
+    let dot = path.rfind(".") catch { NotFound => return "" }
+    let extension = std.text.ascii_lower_str(path[dot + 1..path.len()].clone()).clone()
+    match extension {
+        "html" | "htm" => "text/html; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "js" | "mjs" | "cjs" => "text/javascript; charset=utf-8"
+        "json" | "map" => "application/json"
+        "webmanifest" => "application/manifest+json"
+        "txt" => "text/plain; charset=utf-8"
+        "md" => "text/markdown; charset=utf-8"
+        "csv" => "text/csv; charset=utf-8"
+        "xml" => "application/xml"
+        "svg" => "image/svg+xml"
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "avif" => "image/avif"
+        "ico" => "image/x-icon"
+        "woff" => "font/woff"
+        "woff2" => "font/woff2"
+        "ttf" => "font/ttf"
+        "otf" => "font/otf"
+        "wasm" => "application/wasm"
+        "pdf" => "application/pdf"
+        "zip" => "application/zip"
+        "mp4" => "video/mp4"
+        "webm" => "video/webm"
+        "mp3" => "audio/mpeg"
+        "wav" => "audio/wav"
+        "ogg" => "audio/ogg"
+        _ => ""
+    }
+}

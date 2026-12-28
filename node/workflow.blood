@@ -1,0 +1,291 @@
+/// A workflow instance is one cell. A worker leases a run, replays the workflow from its start
+/// with the results of the finished steps, and stores each new result durably before the
+/// workflow continues. A run ends when the workflow finishes or stops at a sleep, a wait or a
+/// step to retry; the timer starts the next one.
+namespace cytra_node
+
+/// Leases a run if one is due: empty, or its number and an `EV_WORKFLOW` event.
+const RUN_TAKE: u8 = 110
+/// Ends a run: its number, then 0 (stopped at a step), 1 and the output, or 2 and the error.
+const RUN_END: u8 = 111
+const MAX_RESULT: u64 = 1_048_576
+const MAX_RESULTS: i64 = 16_777_216
+const DAY_MS: i64 = 86_400_000
+
+fn workflow_schema(mut b: Body) needs { std.sys.Fs } fails { Fail } {
+    exec(mut b, "CREATE TABLE IF NOT EXISTS _cytra_run(id INTEGER PRIMARY KEY, status TEXT NOT NULL, params BLOB NOT NULL, created_ms INTEGER NOT NULL, run INTEGER NOT NULL, output TEXT, error TEXT)")?
+    // `tag`: null while unfinished, else 0 failed, 1 done, 2 timed out.
+    exec(mut b, "CREATE TABLE IF NOT EXISTS _cytra_step(seq INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, tag INTEGER, value TEXT, attempts INTEGER NOT NULL, wake_ms INTEGER, event TEXT)")?
+    exec(mut b, "CREATE TABLE IF NOT EXISTS _cytra_event(seq INTEGER PRIMARY KEY, type TEXT NOT NULL, payload TEXT NOT NULL, at_ms INTEGER NOT NULL)")?
+}
+
+struct Status { status: str, run_id: i64 }
+fn status_of(mut b: Body) -> Option<Status> needs { std.sys.Fs } fails { Fail } {
+    let got = query(mut b, "SELECT status, run FROM _cytra_run WHERE id = 1", [])?
+    if got.len() == 0 { return .None }
+    .Some(Status { status: got.rows[0].vals[0].as_str() ?? "", run_id: got.rows[0].vals[1].as_i64() ?? 0 })
+}
+fn set_status(mut b: Body, status: str) needs { std.sys.Fs } fails { Fail } {
+    let _ = run(mut b, "UPDATE _cytra_run SET status = ? WHERE id = 1", [bsqlite.OwnedVal.text(status)])?
+}
+fn active(s: str) -> bool { s == "queued" || s == "running" || s == "waiting" }
+fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+fn workflow_event(mut b: Body, app: Facts, name: str, code: u8, mut r: cytra.wire.Reader, args: [u8], now: i64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+    workflow_schema(mut b)?
+    let current = status_of(mut b)?
+    let instance = name[(name.find("/") ?? 0) + 1..name.len()].clone()
+    let out = std.bytes.Bytes.new()
+    match code {
+        cytra.op.WF_CREATE => {
+            if current is .Some(_) { fail failed("workflow instance already exists") }
+            if app.class is .None { fail failed("no such workflow") }
+            let params = r.span(args) catch { _ => fail malformed() }
+            let _ = run(mut b, "INSERT INTO _cytra_run(id, status, params, created_ms, run) VALUES (1, 'queued', ?, ?, 0)", [bsqlite.OwnedVal.blob(params), .Int(now)])?
+            set_alarm(mut b, .Some(now))?
+        }
+        cytra.op.WF_STATUS => if current is .Some(_) { put_status(mut b, mut out)? }
+        cytra.op.WF_CONTROL => {
+            let .Some(s) = current else { fail failed("workflow instance not found") }
+            control(mut b, s, r.str(args) catch { _ => fail malformed() }, now)?
+        }
+        cytra.op.WF_EVENT => {
+            let .Some(s) = current else { fail failed("workflow instance not found") }
+            if !active(s.status) && s.status != "paused" { fail failed("cannot send an event to a ${s.status} instance") }
+            let (kind, payload) = try { (r.str(args)?, r.str(args)?) } catch { _ => fail malformed() }
+            deliver_event(mut b, s, kind, payload, now)?
+        }
+        RUN_TAKE => if current is .Some(s) && active(s.status) && b.alarm.at is .Some(at) && at <= now { take_run(mut b, app, instance, s, now, mut out)? }
+        WAKE => return alarm_answer(b.alarm.at)
+        _ => {
+            let run_id = r.i64(args) catch { _ => fail malformed() }
+            // A run that lost its lease, or was paused or terminated, has no say any more.
+            if !(current is .Some(s) && s.run_id == run_id) { fail Fail { status: 409, message: "this run was stopped", kind: .Suspended } }
+            run_event_of(mut b, code, mut r, args, now, mut out)?
+        }
+    }
+    out
+}
+
+fn put_status(mut b: Body, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Fail } {
+    let got = query(mut b, "SELECT status, output, error FROM _cytra_run WHERE id = 1", [])?
+    let row = got.rows[0].vals
+    cytra.wire.put_str(mut out, row[0].as_str() ?? "")
+    for i in 1..3 {
+        if row[i].as_str() is .Some(s) { out.push_byte(1); cytra.wire.put_str(mut out, s) } else { out.push_byte(0) }
+    }
+}
+
+/// Bumping the run number stops a run that is under way at its next step.
+fn stop_run(mut b: Body, status: str) needs { std.sys.Fs } fails { Fail } {
+    let _ = run(mut b, "UPDATE _cytra_run SET status = ?, run = run + 1 WHERE id = 1", [text(status)])?
+    set_alarm(mut b, .None)?
+}
+
+fn control(mut b: Body, s: Status, action: str, now: i64) needs { std.sys.Fs } fails { Fail } {
+    match action {
+        "pause" => {
+            if s.status == "paused" { return }
+            if !active(s.status) { fail failed("cannot pause a ${s.status} instance") }
+            stop_run(mut b, "paused")?
+        }
+        "resume" => if s.status == "paused" { schedule(mut b, now, "queued")? }
+        "terminate" => {
+            if s.status == "terminated" { return }
+            if !active(s.status) && s.status != "paused" { fail failed("cannot terminate a ${s.status} instance") }
+            stop_run(mut b, "terminated")?
+        }
+        _ => fail failed("unknown action $action")
+    }
+}
+
+/// Sets the alarm for the next run: when the unfinished step is due, or at once.
+fn schedule(mut b: Body, now: i64, ready: str) needs { std.sys.Fs } fails { Fail } {
+    let at = std.num.max(int_at(query(mut b, "SELECT min(wake_ms) FROM _cytra_step WHERE tag IS NULL", [])?, 0) ?? now, now)
+    set_status(mut b, if at > now { "waiting" } else { ready })?
+    set_alarm(mut b, .Some(at))?
+}
+
+fn deliver_event(mut b: Body, s: Status, kind: str, payload: str, now: i64) needs { std.sys.Fs } fails { Fail } {
+    if payload.len() > MAX_RESULT { fail failed("an event payload is at most 1 MiB") }
+    if (int_at(query(mut b, "SELECT count(*) FROM _cytra_event", [])?, 0) ?? 0) >= 10_000 { fail failed("the instance holds too many undelivered events") }
+    let _ = run(mut b, "INSERT INTO _cytra_event(type, payload, at_ms) VALUES (?, ?, ?)", [text(kind), text(payload), .Int(now)])?
+    let got = query(mut b, "SELECT name FROM _cytra_step WHERE tag IS NULL AND event = ? ORDER BY seq LIMIT 1", [text(kind)])?
+    if got.len() == 0 { return }
+    let _ = consume(mut b, got.rows[0].vals[0].as_str() ?? "", kind)?
+    if s.status == "waiting" { schedule(mut b, now, "running")? }
+}
+
+/// Finishes a wait with the oldest event of its type, if there is one.
+fn consume(mut b: Body, step: str, kind: str) -> Option<str> needs { std.sys.Fs } fails { Fail } {
+    let got = query(mut b, "SELECT seq, payload, at_ms FROM _cytra_event WHERE type = ? ORDER BY seq LIMIT 1", [text(kind)])?
+    if got.len() == 0 { return .None }
+    let row = got.rows[0].vals
+    let value = "${row[2].as_i64() ?? 0} $kind ${row[1].as_str() ?? ""}"
+    let _ = run(mut b, "DELETE FROM _cytra_event WHERE seq = ?", [row[0].clone()])?
+    finish_step(mut b, step, 1, value)?
+    .Some(value)
+}
+
+fn finish_step(mut b: Body, name: str, tag: i64, value: str) needs { std.sys.Fs } fails { Fail } {
+    let _ = run(mut b, "INSERT INTO _cytra_step(name, tag, value, attempts) VALUES (?1, ?2, ?3, 1) ON CONFLICT(name) DO UPDATE SET tag = ?2, value = ?3, wake_ms = NULL",
+        [text(name), .Int(tag), text(value)])?
+}
+
+fn end_run(mut b: Body, status: str, output: bsqlite.OwnedVal, error: bsqlite.OwnedVal) needs { std.sys.Fs } fails { Fail } {
+    let _ = run(mut b, "UPDATE _cytra_run SET status = ?, run = run + 1, output = ?, error = ? WHERE id = 1", [text(status), output.clone(), error.clone()])?
+    set_alarm(mut b, .None)?
+}
+
+fn take_run(mut b: Body, app: Facts, instance: str, s: Status, now: i64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Fail } {
+    let .Some(class) = app.class else {
+        end_run(mut b, "errored", .Null, text("the workflow is not in the current deployment"))?
+        return
+    }
+    // Sleeps and waits whose time has come. A step to retry stays unfinished and runs again.
+    let _ = run(mut b, "UPDATE _cytra_step SET tag = 1, value = 'null', wake_ms = NULL WHERE tag IS NULL AND wake_ms <= ? AND event = ''", [.Int(now)])?
+    let _ = run(mut b, "UPDATE _cytra_step SET tag = 2, value = 'waitForEvent step ' || name || ' timed out', wake_ms = NULL WHERE tag IS NULL AND wake_ms <= ? AND event != ''", [.Int(now)])?
+    let _ = run(mut b, "UPDATE _cytra_run SET status = 'running', run = run + 1 WHERE id = 1", [])?
+    // The lease: if this run is never heard of again, the next one starts then.
+    set_alarm(mut b, .Some(now + LEASE_MS))?
+    let row = query(mut b, "SELECT params, created_ms FROM _cytra_run WHERE id = 1", [])?
+    cytra.wire.put_i64(mut out, s.run_id + 1)
+    cytra.wire.put_str(mut out, class)
+    cytra.wire.put_str(mut out, instance)
+    cytra.wire.put_bytes(mut out, blob_of(row.rows[0].vals[0]).view_of())
+    cytra.wire.put_i64(mut out, row.rows[0].vals[1].as_i64() ?? 0)
+    let steps = query(mut b, "SELECT name, tag, value FROM _cytra_step WHERE tag IS NOT NULL ORDER BY seq", [])?
+    out.push_u32_le(steps.len().to_u32())
+    for row in steps.rows {
+        cytra.wire.put_str(mut out, row.vals[0].as_str() ?? "")
+        out.push_byte((row.vals[1].as_i64() ?? 0).to_u8())
+        cytra.wire.put_str(mut out, row.vals[2].as_str() ?? "")
+    }
+}
+
+/// What a run reports about its steps. The answer goes back to the application; see `cytra.op`.
+fn run_event_of(mut b: Body, code: u8, mut r: cytra.wire.Reader, args: [u8], now: i64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Fail } {
+    match code {
+        cytra.op.STEP_DONE => {
+            let (step, value) = try { (r.str(args)?, r.str(args)?) } catch { _ => fail malformed() }
+            let stored = int_at(query(mut b, "SELECT coalesce(sum(length(value)), 0) FROM _cytra_step", [])?, 0) ?? 0
+            if value.len() > MAX_RESULT {
+                refuse_step(mut b, step, "step $step: the result is ${value.len()} bytes; the limit is 1 MiB", mut out)?
+            } else if stored + value.len().to_i64() > MAX_RESULTS {
+                refuse_step(mut b, step, "step $step: the instance's step results would reach ${stored + value.len().to_i64()} bytes; the limit is 16 MiB in total", mut out)?
+            } else {
+                finish_step(mut b, step, 1, value)?
+            }
+            // The run is alive: give it the full time again.
+            set_alarm(mut b, .Some(now + LEASE_MS))?
+        }
+        cytra.op.STEP_FAILED => {
+            let (step, error, limit, delay, backoff) = try { (r.str(args)?, r.str(args)?, r.u64(args)?, r.u64(args)?, r.byte(args)?) } catch { _ => fail malformed() }
+            let _ = run(mut b, "INSERT INTO _cytra_step(name, attempts) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET attempts = attempts + 1", [text(step)])?
+            let attempts = int_at(query(mut b, "SELECT attempts FROM _cytra_step WHERE name = ?", [text(step)])?, 0) ?? 1
+            if attempts.to_u64() > limit {
+                refuse_step(mut b, step, "step $step failed after $attempts attempts: $error", mut out)?
+            } else {
+                let base = std.num.min(delay, DAY_MS.to_u64()).to_i64()
+                let ms = match backoff { 0 => base, 1 => base * attempts, _ => base * (1i64 << std.num.min(attempts - 1, 30)) }
+                let _ = run(mut b, "UPDATE _cytra_step SET wake_ms = ? WHERE name = ?", [.Int(now + std.num.min(ms, DAY_MS)), text(step)])?
+            }
+        }
+        cytra.op.STEP_SLEEP => {
+            let (step, ms) = try { (r.str(args)?, r.u64(args)?) } catch { _ => fail malformed() }
+            wait_until(mut b, step, now + std.num.min(ms, 365 * DAY_MS.to_u64()).to_i64(), "")?
+        }
+        cytra.op.STEP_WAIT => {
+            let (step, kind, ms) = try { (r.str(args)?, r.str(args)?, r.u64(args)?) } catch { _ => fail malformed() }
+            match consume(mut b, step, kind)? {
+                .Some(raw) => out.push_str(raw)
+                .None => wait_until(mut b, step, now + std.num.min(ms, 365 * DAY_MS.to_u64()).to_i64(), kind)?
+            }
+        }
+        RUN_END => {
+            let (tag, value) = try { (r.byte(args)?, r.str(args)?) } catch { _ => fail malformed() }
+            match tag {
+                0 => {
+                    let _ = run(mut b, "UPDATE _cytra_run SET run = run + 1 WHERE id = 1", [])?
+                    schedule(mut b, now, "running")?
+                }
+                1 if value.len() > MAX_RESULT => end_run(mut b, "errored", .Null, text("the workflow output exceeds 1 MiB"))?
+                1 => end_run(mut b, "complete", text(value), .Null)?
+                _ => end_run(mut b, "errored", .Null, text(value))?
+            }
+        }
+        _ => fail malformed()
+    }
+}
+
+fn wait_until(mut b: Body, step: str, at: i64, kind: str) needs { std.sys.Fs } fails { Fail } {
+    let _ = run(mut b, "INSERT INTO _cytra_step(name, attempts, wake_ms, event) VALUES (?, 0, ?, ?) ON CONFLICT(name) DO NOTHING", [text(step), .Int(at), text(kind)])?
+}
+
+/// Fails a step for good and says so to the application.
+fn refuse_step(mut b: Body, step: str, why: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Fail } {
+    finish_step(mut b, step, 0, why)?
+    cytra.codec.put_error(mut out, cytra.Error { message: why.clone(), kind: .StepFailed })
+}
+
+/// Runs a workflow instance from its last finished step to its next stop, if it is due.
+fn Node.run_workflow(n: Node, key: str) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let none = std.bytes.Bytes.new()
+    let taken = n.invoke(key, RUN_TAKE, none.view_of(), [])?
+    if taken.len() == 0 { return }
+    let r = cytra.wire.Reader {}
+    let run_id = r.i64(taken.view_of()) catch { _ => fail malformed() }
+    let ctx = Ctx { key: key.clone(), run_id: run_id.to_u64() }
+    let got = try n.run_app(mut ctx, cytra.op.EV_WORKFLOW, taken.view_of()[r.at..taken.len()])
+    let end = std.bytes.Bytes.new()
+    cytra.wire.put_i64(mut end, run_id)
+    if ctx.suspended {
+        end.push_byte(0)
+        cytra.wire.put_str(mut end, "")
+    } else if got is .Err(e) && e.message == CRASHED && ctx.step.name != "" {
+        // The step brought the process down: that is a failed attempt like any other.
+        let _ = n.report_step(ctx, e.message)?
+        end.push_byte(0)
+        cytra.wire.put_str(mut end, "")
+    } else {
+        match got {
+            .Ok(b) => { end.push_byte(1); cytra.wire.put_str(mut end, b.to_str() ?? "null") }
+            .Err(e) => { end.push_byte(2); cytra.wire.put_str(mut end, e.message) }
+        }
+    }
+    let _ = n.invoke(key, RUN_END, end.view_of(), [])?
+}
+
+/// Reports the running step's failure.
+fn Node.report_step(n: Node, ctx: Ctx, error: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(ctx.run_id)
+    cytra.wire.put_str(mut b, ctx.step.name)
+    cytra.wire.put_str(mut b, error)
+    b.push_u64_le(ctx.step.limit)
+    b.push_u64_le(ctx.step.delay_ms)
+    b.push_byte(ctx.step.backoff)
+    n.invoke(ctx.key, cytra.op.STEP_FAILED, b.view_of(), [])?
+}
+
+/// A host call about a step of the running workflow.
+fn Node.step_call(n: Node, mut ctx: Ctx, code: u8, args: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    if ctx.run_id == 0 { fail failed("steps belong to workflows") }
+    let r = cytra.wire.Reader {}
+    if code == cytra.op.STEP_BEGIN {
+        ctx.step = try { StepPlan { name: r.str(args)?, limit: r.u64(args)?, delay_ms: r.u64(args)?, backoff: r.byte(args)? } } catch { _ => fail malformed() }
+        return cytra.done()
+    }
+    let out = if code == cytra.op.STEP_FAILED {
+        let (_name, error) = try { (r.str(args)?, r.str(args)?) } catch { _ => fail malformed() }
+        n.report_step(ctx, error)?
+    } else {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(ctx.run_id)
+        b.push_bytes(args)
+        n.invoke(ctx.key, code, b.view_of(), [])?
+    }
+    ctx.step = StepPlan {}
+    if code != cytra.op.STEP_DONE && out.len() == 0 { ctx.suspended = true }
+    out
+}

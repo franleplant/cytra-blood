@@ -1,0 +1,88 @@
+/// The public listener: static assets, then the application's entry point.
+namespace cytra_node
+
+/// Runs the stateless entry point on a request.
+fn Node.entry(n: Node, q: web.Request) -> web.Response needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let b = std.bytes.Bytes.with_capacity(q.body.len() + 512)
+    cytra.wire.put_str(mut b, q.method)
+    cytra.wire.put_str(mut b, q.url)
+    b.push_u32_le(q.headers.len().to_u32())
+    for h in q.headers {
+        cytra.wire.put_str(mut b, h.name)
+        cytra.wire.put_str(mut b, h.value)
+    }
+    cytra.wire.put_bytes(mut b, q.body.view_of())
+    let ctx = Ctx {}
+    match try n.run_app(mut ctx, cytra.op.EV_WORKER, b.view_of()) {
+        .Ok(out) => {
+            let r = cytra.wire.Reader {}
+            match try cytra.codec.get_response(mut r, out.view_of()) {
+                .Ok(a) => from_app(a)
+                .Err(_) => web.Response.text(500, "malformed response")
+            }
+        }
+        .Err(e) => web.Response.text(e.status, e.message)
+    }
+}
+
+fn internal_header(name: str) -> bool { web.header_eq(name, UPGRADE_HEADER) || web.header_eq(name, CELL_HEADER) }
+
+/// Answers one request of the public listener.
+fn Node.public(n: Node, q: web.Request) -> web.Response needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    n.check_lease() catch { e => return web.Response.text(e.status, e.message) }
+    let first = Mutex.with(n.app, { a => match a.deployment.config.assets { .Some(c) => !c.run_worker_first, .None => false } })
+    if first {
+        let probe = cytra.Request { method: q.method.clone(), url: q.url.clone() }
+        for h in q.headers { probe.headers.push(cytra.Header { name: h.name.clone(), value: h.value.clone() }) }
+        match try n.asset(probe, true) {
+            .Ok(found) => if found is .Some(r) { return from_app(r) }
+            .Err(e) => return web.Response.text(e.status, e.message)
+        }
+    }
+    n.entry(q)
+}
+
+pub linear struct Client { node: Shared<Node>, fd: std.os.Fd, internal: bool }
+
+fn client_main(move a: Client) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let Client { node, fd, internal } = move a
+    let c = web.Conn.new(move fd)
+    let socket = Shared.with(node, { n => serve_client(n, mut c, internal) })
+    match socket {
+        .Some(q) => {
+            let raw = c.fd.borrow().raw_fd()
+            let (fd, rest) = web.Conn.into_parts(move c)
+            let s = Shared.new(ClientSocket { state: Mutex.new(SocketState { fd: move fd }), raw })
+            Shared.with(node, { n => n.serve_socket(s, rest, q) })
+            ClientSocket.release(move s)
+        }
+        .None => web.Conn.close(move c)
+    }
+    Node.release(move node)
+}
+
+/// Serves requests until the connection ends, or returns the one that asks for a WebSocket.
+fn serve_client(n: Node, mut c: web.Conn, internal: bool) -> Option<web.Request> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    while true {
+        let got = c.read_request() catch { e => {
+            if !(e is .Closed | .Io(_)) { c.write_response(web.Response.text(400, "$e"), false, 0, true) ?? () }
+            break
+        } }
+        let q = got.msg
+        if internal {
+            let r = n.internal(q)
+            c.write_response(r, false, 0, got.close) catch { _ => break }
+        } else {
+            let kept: Vec<web.Header> = []
+            for h in q.headers { if !internal_header(h.name) { kept.push(h.clone()) } }
+            q.headers = kept
+            let upgrade = q.header("upgrade") is .Some(u) && web.header_eq(u, "websocket")
+            if upgrade && q.header("sec-websocket-key") is .Some(_) { return .Some(q) }
+            let r = n.public(q)
+            let head = q.method == "HEAD"
+            c.write_response(r, head, r.body.len(), got.close) catch { _ => break }
+        }
+        if got.close { break }
+    }
+    .None
+}

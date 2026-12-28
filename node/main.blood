@@ -1,0 +1,224 @@
+/// `cytra`: durable actors on nothing but a bucket.
+///
+///   cytra deploy DIR
+///   cytra node --node-id ID --data-dir DIR --listen ADDR --internal-listen ADDR [--advertise ADDR]
+///   cytra cells
+///
+/// The bucket comes from the environment: CYTRA_BUCKET (`s3://name`), CYTRA_ENDPOINT, CYTRA_REGION,
+/// AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+namespace cytra_node
+
+fn flag(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    fallback.clone()
+}
+fn var(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? fallback.clone() }
+fn var_ms(name: str, fallback: i64) -> i64 needs { std.sys.Env } { std.num.parse_i64(var(name, "")) ?? fallback }
+
+fn open_bucket() -> S3 needs { std.sys.Env, std.sys.Dns } fails { S3Error } {
+    let bucket = var("CYTRA_BUCKET", "")
+    if bucket.starts_with("s3://") { bucket = bucket[5..bucket.len()].clone() }
+    if bucket == "" { fail S3Error.Io("CYTRA_BUCKET is not set") }
+    S3.open(var("CYTRA_ENDPOINT", ""), bucket, var("CYTRA_REGION", "us-east-1"), var("AWS_ACCESS_KEY_ID", ""), var("AWS_SECRET_ACCESS_KEY", ""))?
+}
+
+/// The key that peers sign with. The first node of a fleet makes it.
+fn peer_key(s3: S3) -> str needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let path = "fleet/peer-key"
+    let _ = try s3.put(path, cytra.owned("${random_id()}${random_id()}"), .Absent)
+    let .Some(b) = s3.get(path) catch { e => fail from_s3(e) } else { fail unavailable("no peer key") }
+    b.body.to_str() ?? ""
+}
+
+fn Node.open(move s3: S3, move listener: std.os.Fd, options: Options) -> Node needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    errdefer std.sys.Net.close_quiet(move listener)
+    errdefer S3.close(move s3)
+    let key = peer_key(s3)?
+    let slots = Vec.new_linear<Slot>()
+    let registry = Registry {}
+    for i in 0..options.max_cells {
+        slots.push_linear(Slot {
+            gate: std.sync.Semaphore.new(1), upload: std.sync.Semaphore.new(1), out: std.sync.Semaphore.new(1),
+            body: Mutex.new(Body.new()), proof: Mutex.new(Proof {})
+        })
+        registry.free.push(options.max_cells - 1 - i)
+        registry.pins.push(0)
+        registry.used.push(0)
+        registry.keys.push("")
+    }
+    Node {
+        session: random_id(), s3: move s3, slots: move slots, registry: Mutex.new(registry), routes: Mutex.new(Map.new()),
+        lease_until: Atomic.new(0i64), peer_key: key, app: Mutex.new(App {}), assets: Mutex.new(AssetCache {}),
+        guest: Mutex.new(Guest.new(move listener, app_socket(options))), running: Mutex.new(Map.new()), timers: Mutex.new(std.BTreeMap.new()),
+        timer_wake: std.sync.Semaphore.new(0), jobs: std.sync.Channel.unbounded<Job>(), sockets: Mutex.new(Sockets.new()),
+        ids: Atomic.new(1u64), peers: Mutex.new(Vec.new_linear<PeerConn>()), crons: Mutex.new(now_ms() / 60_000), options: options.clone()
+    }
+}
+
+fn app_socket(o: Options) -> str { "${o.data_dir}/app.sock" }
+
+/// Drops a share of the node. The last one closes everything.
+pub fn Node.release(move s: Shared<Node>) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } { Shared.release_with(move s, { move n => Node.close(move n) }) }
+
+fn Node.close(move n: Node) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let Node { options, session, s3, slots, registry, routes, lease_until, peer_key, app, assets, guest, running, timers, timer_wake, jobs, sockets, ids, peers, crons } = move n
+    S3.close(move s3)
+    slots.drain_with({ move s =>
+        let Slot { gate, upload, out, body, proof } = move s
+        let b = Mutex.into_inner(move body)
+        b.reset()
+        let Body { db, wal, .. } = move b
+        db.drain_with({ move d => bsqlite.Database.close(move d) })
+        wal.drain_with({ move f => std.sys.Fs.close_quiet(move f) })
+        let _ = Mutex.into_inner(move proof)
+    })
+    let _ = Mutex.into_inner(move registry)
+    let _ = Mutex.into_inner(move routes)
+    let _ = Mutex.into_inner(move app)
+    let _ = Mutex.into_inner(move assets)
+    let g = Mutex.into_inner(move guest)
+    Guest.close(move g)
+    let _ = Mutex.into_inner(move running)
+    let _ = Mutex.into_inner(move timers)
+    std.sync.Channel.release(move jobs)
+    let Sockets { index, held } = Mutex.into_inner(move sockets)
+    held.drain_with({ move h =>
+        let Held { id, socket } = move h
+        ClientSocket.release(move socket)
+    })
+    let idle = Mutex.into_inner(move peers)
+    idle.drain_with({ move p =>
+        let PeerConn { addr, conn } = move p
+        web.Conn.close(move conn)
+    })
+    let _ = Mutex.into_inner(move crons)
+}
+
+fn start(node: Shared<Node>, role: Role, move listener: Vec<std.os.Fd>, mut threads: Vec<std.sys.Thread<()>>) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Threads } {
+    match move std.sys.Thread.spawn(Worker { node: node.share(), role, listener: move listener }, std.sys.Thread.Options { stack_bytes: .Some(4_194_304) }, { move w => worker_main(move w) }) {
+        .Ok(t) => threads.push_linear(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            log("cannot start a thread: $error")
+            let Worker { node: again, role: _, listener: l } = move arg
+            l.drain_with({ move f => std.sys.Net.close_quiet(move f) })
+            Node.release(move again)
+        }
+    }
+}
+
+/// Accepts connections until the listener fails; each gets a thread.
+fn accept_loop(node: Shared<Node>, l: std.os.Fd, internal: bool) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Threads } {
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    while true {
+        let fd = std.sys.Net.accept(l) catch { e => {
+            log("accept: ${e.kind}")
+            pause(100)
+            continue
+        } }
+        web.reap(mut threads)
+        match move std.sys.Thread.spawn(Client { node: node.share(), fd: move fd, internal }, std.sys.Thread.Options { stack_bytes: .Some(4_194_304) }, { move c => client_main(move c) }) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let Client { node: again, fd: unused, internal: _ } = move arg
+                std.sys.Net.close_quiet(move unused)
+                Node.release(move again)
+            }
+        }
+    }
+    threads.drain_with({ move t => std.sys.Thread.join(move t) })
+}
+
+/// Files of an earlier run. Nothing in them is needed: the bucket has every acknowledged write.
+fn clear_data(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.contains(".db") || e.name.ends_with(".sock") { std.sys.Fs.remove("$dir/${e.name}") ?? () }
+    }
+}
+
+fn listen_on(addr: str) -> std.os.Fd needs { std.sys.Net } fails { Fail } {
+    let a = std.sys.SocketAddr.parse(addr) catch { _ => fail failed("bad address $addr") }
+    std.sys.Net.listen(a, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail failed("listen on $addr: ${e.kind}") }
+}
+
+fn node_options() -> Options needs { std.sys.Env } {
+    let internal = flag("--internal-listen", "127.0.0.1:8081")
+    Options {
+        id: flag("--node-id", "a"), data_dir: flag("--data-dir", ".cytra/node"), advertise: flag("--advertise", internal),
+        ttl_ms: var_ms("CYTRA_TTL_MS", 10_000), idle_ms: var_ms("CYTRA_IDLE_MS", 60_000),
+    }
+}
+
+fn Node.get_ready(n: Node) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    n.renew_lease()?
+    n.load_deployment()?
+}
+
+fn run_node(move s3: S3, options: Options) needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Threads, std.sys.Unix } fails { Fail } {
+    let opened = try {
+        clear_data(options.data_dir)?
+        let l = std.sys.Unix.listen_with_mode(app_socket(options), 1024, 384)?
+        std.sys.Net.set_nonblocking(l, true) ?? ()
+        move l
+    }
+    let app = match move opened {
+        .Ok(l) => l
+        .Err(e) => { S3.close(move s3); fail failed("${options.data_dir}: ${e.kind}") }
+    }
+    let node = Shared.new(Node.open(move s3, move app, options)?)
+    defer Node.release(move node)
+    let public = listen_on(flag("--listen", "127.0.0.1:8080"))?
+    defer std.sys.Net.close_quiet(move public)
+    let internal = listen_on(flag("--internal-listen", "127.0.0.1:8081"))?
+    let ready = Shared.with(node, { n => try n.get_ready() })
+    if ready is .Err(e) { std.sys.Net.close_quiet(move internal); fail e }
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    defer threads.drain_with({ move t => std.sys.Thread.join(move t) })
+    start(node, .Lease, Vec.new_linear<std.os.Fd>(), mut threads)
+    start(node, .Timers, Vec.new_linear<std.os.Fd>(), mut threads)
+    start(node, .Housekeeping, Vec.new_linear<std.os.Fd>(), mut threads)
+    for _i in 0..JOB_THREADS { start(node, .Jobs, Vec.new_linear<std.os.Fd>(), mut threads) }
+    let peers = Vec.new_linear<std.os.Fd>()
+    peers.push_linear(move internal)
+    start(node, .Internal, move peers, mut threads)
+    log("node ${options.id} serves on ${flag("--listen", "127.0.0.1:8080")}")
+    accept_loop(node, public, false)
+}
+
+/// Lists the cells and the nodes that own them.
+fn list_cells(s3: S3) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Fail } {
+    for k in s3.list("cells/", std.u64.MAX) catch { e => fail from_s3(e) } {
+        if k.ends_with("/own.json") {
+            if (s3.get(k) catch { e => fail from_s3(e) }) is .Some(b) {
+                let o = read_json<Owner>(b)?
+                std.sys.Stdio.write_out("${dec(k[6..k.len() - 9])} ${o.node} ${o.epoch}\n") ?? ()
+            }
+        }
+    }
+}
+
+fn command() needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Threads, std.sys.Unix, std.sys.Env } fails { Fail } {
+    let args = std.os.args()
+    let what = if args.len() > 0 { args[0].clone() } else { "" }
+    if what != "node" && what != "deploy" && what != "cells" { fail failed("usage: cytra node | deploy DIR | cells") }
+    let s3 = open_bucket() catch { e => fail from_s3(e) }
+    if what == "node" { return run_node(move s3, node_options())? }
+    defer S3.close(move s3)
+    if what == "cells" { return list_cells(s3)? }
+    let d = deploy(s3, if args.len() > 1 { args[1].clone() } else { "." })?
+    std.sys.Stdio.write_out("deployed ${d.config.name} ${d.version}\n") ?? ()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        match try command() {
+            .Ok(_) => 0
+            .Err(e) => { log("cytra: ${e.message}"); 1 }
+        }
+    }
+}
