@@ -230,7 +230,12 @@ fn Node.run_event(n: Node, i: u64, key: str, code: u8, body: [u8], chain: Vec<st
     match code {
         WAKE => n.run_alarm(i, key, class, name, chain)?
         cytra.op.EV_WS_MESSAGE => if n.has_socket(i, body, false)? { n.run_actor(i, key, class, name, code, body, chain)? } else { cytra.done() }
-        cytra.op.EV_WS_CLOSE => if n.has_socket(i, body, true)? { n.run_actor(i, key, class, name, code, body, chain)? } else { cytra.done() }
+        // The handler can still read the connection's tags and attachment.
+        cytra.op.EV_WS_CLOSE => if n.has_socket(i, body, false)? {
+            let _ = n.run_actor(i, key, class, name, code, body, chain)?
+            let _ = n.has_socket(i, body, true)?
+            cytra.done()
+        } else { cytra.done() }
         SOCKETS => n.socket_ids(i)?
         _ => n.run_actor(i, key, class, name, code, body, chain)?
     }

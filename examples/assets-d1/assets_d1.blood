@@ -1,0 +1,167 @@
+/// Static assets plus a D1 database, with the routes of the Rust version's assets-d1 example.
+///
+/// The node serves `public/` before the entry point runs (see `assets` in cytra.json). The entry
+/// point handles `/api/*`:
+///
+///   GET    /api/notes             every note
+///   POST   /api/notes             inserts the body as a note
+///   GET    /api/notes/<id>        one note, 404 if there is none
+///   PUT    /api/notes/<id>        replaces its body
+///   DELETE /api/notes/<id>        deletes it
+///   POST   /api/batch             inserts a JSON array of bodies atomically
+///   POST   /api/exec              runs the body as SQL with `exec`
+///   POST   /api/query             runs the body as one statement: rows and meta
+///   GET    /api/asset?path=/x     fetches an asset through the ASSETS binding
+///   POST   /api/tally/<name>      an actor that writes to D1 and to its own storage
+///
+/// Any other path that gets here answers `worker: <path>`.
+namespace assets_d1
+
+fn db() -> cytra.D1 { cytra.d1("DB") }
+
+fn push_meta(r: cytra.Rows, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("changes")
+    w.u64(r.rows_written)
+    w.key("last_row_id")
+    w.i64(r.last_row_id)
+    w.key("rows_written")
+    w.u64(r.rows_written)
+    w.key("changed_db")
+    w.bool(r.rows_written > 0)
+    w.end_object()
+}
+fn meta(r: cytra.Rows) -> cytra.Response {
+    let w = std.json.Writer.new()
+    push_meta(r, mut w)
+    cytra.Response.json(w.finish())
+}
+
+/// `{"results": [...], "meta": {...}}`, with the column names if asked for.
+fn results(r: cytra.Rows, columns: bool) -> cytra.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if columns {
+        w.key("columns")
+        w.begin_array()
+        for c in r.columns { w.str(c) }
+        w.end_array()
+    }
+    w.key("results")
+    r.push_json(mut w)
+    w.key("meta")
+    push_meta(r, mut w)
+    w.end_object()
+    cytra.Response.json(w.finish())
+}
+
+/// The first row as a JSON object.
+fn first(r: cytra.Rows) -> cytra.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0..r.columns.len() {
+        w.key(r.columns[i])
+        r.rows[0][i].push_json(mut w)
+    }
+    w.end_object()
+    cytra.Response.json(w.finish())
+}
+
+fn api(req: cytra.Request, segs: Vec<str>) -> cytra.Response needs { cytra.Host } fails { cytra.Error } {
+    let route = "${req.method} ${if segs.len() > 1 { segs[1] } else { "" }}"
+    if segs.len() == 3 && segs[1] == "notes" {
+        let id = std.num.parse_i64(segs[2]) catch { _ => fail cytra.error("bad id") }
+        return match req.method {
+            "GET" => {
+                let r = db().query("SELECT id, body, tag FROM notes WHERE id = ?", [.Int(id)])?
+                if r.rows.len() == 0 { cytra.Response.not_found() } else { first(r) }
+            }
+            "PUT" => meta(db().query("UPDATE notes SET body = ?1 WHERE id = ?2", [.Text(req.text()?), .Int(id)])?)
+            "DELETE" => meta(db().query("DELETE FROM notes WHERE id = ?", [.Int(id)])?)
+            _ => cytra.Response.not_found()
+        }
+    }
+    if segs.len() == 3 && segs[1] == "tally" { return cytra.actor("Tally", segs[2]).fetch(req)? }
+    if segs.len() != 2 { return cytra.Response.not_found() }
+    match route {
+        "GET notes" => results(db().query("SELECT id, body, tag FROM notes ORDER BY id", [])?, false)
+        "POST notes" => match try db().query("INSERT INTO notes(body) VALUES (?)", [.Text(req.text()?)]) {
+            .Ok(r) => meta(r)
+            .Err(e) => cytra.Response.new(409, e.message)
+        }
+        "POST batch" => {
+            let all: Vec<cytra.Statement> = []
+            for body in cytra.decode<Vec<str>>(req.body.view_of())? {
+                all.push(cytra.Statement { sql: "INSERT INTO notes(body) VALUES (?)", params: [.Text(body.clone())] })
+            }
+            match try db().batch(all) {
+                .Ok(r) => cytra.Response.json("{\"statements\":${r.len()}}")
+                .Err(e) => cytra.Response.new(409, e.message)
+            }
+        }
+        "POST exec" => match try db().exec(req.text()?) {
+            .Ok(n) => cytra.Response.json("{\"count\":$n}")
+            .Err(e) => cytra.Response.new(400, e.message)
+        }
+        "POST query" => match try db().query(req.text()?, []) {
+            .Ok(r) => results(r, true)
+            .Err(e) => cytra.Response.new(400, e.message)
+        }
+        "GET asset" => {
+            let asset = cytra.Request.get(web_decode(req.query("path") ?? "/"))
+            if req.header("if-none-match") is .Some(tag) { asset.headers.push(cytra.Header { name: "if-none-match", value: tag }) }
+            let r = cytra.assets_fetch("ASSETS", asset)?
+            r.headers.push(cytra.Header { name: "x-via", value: "binding" })
+            r
+        }
+        _ => cytra.Response.not_found()
+    }
+}
+
+fn web_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+fn worker(req: cytra.Request) -> cytra.Response needs { cytra.Host } fails { cytra.Error } {
+    let segs = req.segments()
+    if segs.len() > 0 && segs[0] == "api" { return api(req, segs)? }
+    let r = cytra.Response.text("worker: ${req.path()}")
+    r.headers.push(cytra.Header { name: "x-served-by", value: "worker" })
+    r
+}
+
+/// An actor that uses D1 next to its own storage. It keeps nothing in memory.
+fn tally(id: cytra.ActorId) -> cytra.Response needs { cytra.Host } fails { cytra.Error } {
+    let hits = (cytra.storage.get_json<i64>("hits")? ?? 0) + 1
+    cytra.storage.put_json("hits", hits)?
+    let _ = db().query("INSERT INTO notes(body, tag) VALUES (?, 'actor')", [.Text("${id.name} #$hits")])?
+    let total = db().query("SELECT count(*) AS n FROM notes WHERE tag = 'actor'", [])?.scalar_i64() ?? 0
+    cytra.Response.json("{\"hits\":$hits,\"actor_notes\":$total}")
+}
+
+pub struct App {}
+impl cytra.State for App { fn close(move s: App) {} }
+
+fn App.handle(app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+    match event {
+        .Fetch(req) => cytra.reply(worker(req)?)
+        .Actor(e) => match e.kind {
+            .Fetch(_) if e.id.class == "Tally" => cytra.reply(tally(e.id)?)
+            _ => cytra.done()
+        }
+        _ => fail cytra.error("not handled")
+    }
+}
+
+fn on_event(app: App, link: cytra.Link, event: cytra.Event) -> Result<std.bytes.Bytes, cytra.Error> needs { std.sys.Net, std.sys.Clock } {
+    provide { cytra.Host.Lane(link) } { try app.handle(event) }
+}
+fn lane(move l: cytra.Lane<App>) needs { std.sys.Net, std.sys.Clock } { cytra.run(move l, on_event) }
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        cytra.serve(App {}) { move l, options => std.sys.Thread.spawn(move l, options, { move x => lane(move x) }) }?
+    }
+}

@@ -42,7 +42,7 @@ fn Node.ask(n: Node, addr: str, path: str, move body: std.bytes.Bytes, limit_ms:
     while true {
         let pooled = Mutex.with(n.peers, { mut v => take_conn(mut v, addr) })
         match move pooled {
-            .Some(c) => if web.wait_readable(c.fd, std.sys.Clock.now() + 1) { web.Conn.close(move c) } else { return n.ask_on(move c, addr, q, limit_ms) }
+            .Some(c) => if web.wait_raw(c.fd.borrow().raw_fd(), .Some(0)) { web.Conn.close(move c) } else { return n.ask_on(move c, addr, q, limit_ms) }
             .None => break
         }
     }

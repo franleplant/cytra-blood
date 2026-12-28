@@ -1,0 +1,327 @@
+/// Queues and workflows, with the routes of the Rust version's queues-workflows example.
+///
+///   POST /send/<BINDING>?delay=s     sends the body as one message
+///   POST /send-batch/<BINDING>       a JSON array of strings: one durable batch
+///   GET  /sink                       every delivery and every step's side effects
+///   POST /wf/<BINDING>?id=<id>       creates an instance with the body as its parameters
+///   GET  /wf/<BINDING>/<id>          its status
+///   GET  /wf-find/<BINDING>/<id>     "none", or the status
+///   POST /wf/<BINDING>/<id>/<pause|resume|terminate>
+///   POST /wf/<BINDING>/<id>/event/<type>   sends the JSON body as an event
+///
+/// The consumer records every delivery in the `Sink` actor, then settles by body prefix:
+/// `retry...` retries the message, `throw...` makes the handler fail, `slow...` takes 1.5 s,
+/// anything else is acknowledged. A batch with a `hold...` message takes 600 ms and is counted
+/// in the gauge `<queue>:in-flight` meanwhile, whose peak is `<queue>:peak`. Dead letters are
+/// recorded and acknowledged.
+namespace queues_workflows
+
+fn wait(ms: i64) {
+    let never = std.sync.Semaphore.new(0)
+    let _ = never.acquire_timeout(1, std.time.Duration { ns: ms * 1_000_000 })
+}
+
+fn sink() -> cytra.ActorRef { cytra.actor("Sink", "main") }
+
+/// Records queue deliveries and counts workflow side effects.
+fn sink_event(kind: cytra.Kind) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+    let _ = cytra.storage.sql("CREATE TABLE IF NOT EXISTS deliveries(seq INTEGER PRIMARY KEY, record TEXT NOT NULL)", [])?
+    let _ = cytra.storage.sql("CREATE TABLE IF NOT EXISTS counters(key TEXT PRIMARY KEY, n INTEGER NOT NULL)", [])?
+    match kind {
+        .Fetch(_) => cytra.reply(sink_report()?)
+        .Call { method, payload } => match method {
+            "record" => {
+                let _ = cytra.storage.sql("INSERT INTO deliveries(record) VALUES (?)", [.Text(cytra.text_of(payload.view_of())?)])?
+                cytra.encode(true)
+            }
+            "bump" => {
+                let key = cytra.decode<str>(payload.view_of())?
+                let _ = cytra.storage.sql("INSERT INTO counters(key, n) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET n = n + 1", [.Text(key.clone())])?
+                cytra.encode(cytra.storage.sql("SELECT n FROM counters WHERE key = ?", [.Text(key)])?.scalar_i64() ?? 0)
+            }
+            // A gauge of handlers running at once, and its peak.
+            "enter" | "leave" => {
+                let key = cytra.decode<str>(payload.view_of())?
+                let delta: i64 = if method == "enter" { 1 } else { -1 }
+                let _ = cytra.storage.sql("INSERT INTO counters(key, n) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET n = n + ?2", [.Text("$key:in-flight"), .Int(delta)])?
+                let now = cytra.storage.sql("SELECT n FROM counters WHERE key = ?", [.Text("$key:in-flight")])?.scalar_i64() ?? 0
+                let _ = cytra.storage.sql("INSERT INTO counters(key, n) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET n = max(n, ?2)", [.Text("$key:peak"), .Int(now)])?
+                cytra.encode(true)
+            }
+            _ => fail cytra.error("unknown method $method")
+        }
+        _ => cytra.done()
+    }
+}
+
+fn sink_report() -> cytra.Response needs { cytra.Host } fails { cytra.Error } {
+    let out = "{\"deliveries\":["
+    let first = true
+    for row in cytra.storage.sql("SELECT record FROM deliveries ORDER BY seq", [])?.rows {
+        if !first { out.push(",") }
+        first = false
+        out.push(row[0].as_str() ?? "null")
+    }
+    out.push("],\"counters\":")
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for row in cytra.storage.sql("SELECT key, n FROM counters", [])?.rows {
+        w.key(row[0].as_str() ?? "")
+        w.i64(row[1].as_i64() ?? 0)
+    }
+    w.end_object()
+    out.push(w.finish())
+    out.push("}")
+    cytra.Response.json(out)
+}
+
+/// Side effects live inside steps; the sink counts how often each ran.
+fn bump(id: str, what: str) -> i64 needs { cytra.Host } fails { cytra.Error } { sink().call_json<str, i64>("bump", "$id:$what")? }
+
+@derive(std.Json) struct SignupParams {
+    name: str = ""
+    /// Sleep this long between the first and the second step.
+    sleep_ms: u64 = 0
+    /// The `flaky` step brings the process down this many times first...
+    panic_times: i64 = 0
+    /// ... then fails this many times before it succeeds.
+    fail_times: i64 = 0
+    retries: u64 = 0
+    /// A `big` step returns a string this long (0: no such step).
+    big: u64 = 0
+    /// Handle the final error of `flaky` and `big` instead of returning it.
+    r#catch: bool = false
+}
+
+fn crash(at: u64) -> u8 {
+    let none: Vec<u8> = []
+    none[at]
+}
+
+/// create-user, sleep, flaky (retried), [big], send-email.
+fn signup(event: cytra.WorkflowEvent, mut step: cytra.Step) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+    let p = cytra.decode<SignupParams>(event.payload.view_of())?
+    let id = event.instance
+    let user = step.run<str>("create-user", cytra.Retry {}) { try { let _ = bump(id, "create-user")?; "user-${p.name}" } }?
+    if p.sleep_ms > 0 { step.sleep("wait", p.sleep_ms)? }
+    let caught: Vec<str> = []
+    let retry = cytra.Retry { limit: p.retries, delay_ms: 200, backoff: .Constant }
+    let flaky = try step.run<i64>("flaky", retry) { try {
+        let n = bump(id, "flaky")?
+        if n <= p.panic_times { let _ = crash(n.to_u64()) }
+        if n <= p.panic_times + p.fail_times { fail cytra.error("flaky failure $n") }
+        n
+    } }
+    let attempts = match flaky {
+        .Ok(n) => n
+        .Err(e) => {
+            if !(p.r#catch && e.is_step_failure()) { fail e }
+            let _ = step.run<i64>("fallback", cytra.Retry {}) { try { bump(id, "fallback")? } }?
+            caught.push(e.message.clone())
+            -1i64
+        }
+    }
+    if p.big > 0 {
+        let big = try step.run<str>("big", cytra.Retry {}) { .Ok("x".repeat(p.big)) }
+        match big {
+            .Ok(_) => {}
+            .Err(e) => if p.r#catch && e.is_step_failure() { caught.push(e.message.clone()) } else { fail e }
+        }
+    }
+    let _ = step.run<i64>("send-email", cytra.Retry {}) { try { bump(id, "send-email")? } }?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("user")
+    w.str(user)
+    w.key("flaky_attempts")
+    w.i64(attempts)
+    if p.r#catch {
+        w.key("caught")
+        w.begin_array()
+        for c in caught { w.str(c) }
+        w.end_array()
+    }
+    w.end_object()
+    cytra.owned(w.finish())
+}
+
+@derive(std.Json) struct ApprovalParams {
+    /// Sleep this long before the first wait.
+    sleep_ms: u64 = 0
+    /// How long each wait lasts (default: 60 s).
+    timeout_ms: u64 = 0
+    /// Wait once, handling a timeout (with a default payload) here.
+    catch_timeout: bool = false
+}
+
+/// start, sleep, wait "first", between, wait "second", finish. Both waits expect a `vote` event,
+/// so each consumes one.
+fn approval(event: cytra.WorkflowEvent, mut step: cytra.Step) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+    let p = cytra.decode<ApprovalParams>(event.payload.view_of())?
+    let id = event.instance
+    let timeout = if p.timeout_ms == 0 { 60_000 } else { p.timeout_ms }
+    let _ = step.run<i64>("start", cytra.Retry {}) { try { bump(id, "start")? } }?
+    if p.sleep_ms > 0 { step.sleep("before-wait", p.sleep_ms)? }
+    if p.catch_timeout {
+        let first = match try step.wait_for_event("first", "vote", timeout) {
+            .Ok(ev) => ev.payload.clone()
+            .Err(e) => {
+                if e.is_suspended() { fail e }
+                // Outside a step on purpose: this counts every replay that saw an error here.
+                let _ = bump(id, if e.is_timeout() { "caught-timeout" } else { "caught-other" })?
+                if !e.is_timeout() { fail e }
+                "\"default\""
+            }
+        }
+        let _ = step.run<i64>("finish", cytra.Retry {}) { try { bump(id, "finish")? } }?
+        return cytra.owned("{\"first\":$first}")
+    }
+    // A timeout fails the step; `?` errors the instance with it.
+    let first = step.wait_for_event("first", "vote", timeout)?
+    let _ = step.run<i64>("between", cytra.Retry {}) { try { bump(id, "between")? } }?
+    let second = step.wait_for_event("second", "vote", timeout)?
+    let _ = step.run<i64>("finish", cytra.Retry {}) { try { bump(id, "finish")? } }?
+    cytra.owned("{\"first\":${first.payload},\"second\":${second.payload},\"type\":\"${first.event_type}\",\"ordered\":${first.timestamp_ms <= second.timestamp_ms}}")
+}
+
+fn consume(mut batch: cytra.Batch) needs { cytra.Host } fails { cytra.Error } {
+    let size = batch.messages.len()
+    let hold = false
+    for m in batch.messages { if (cytra.text_of(m.body.view_of()) ?? "").starts_with("hold") { hold = true } }
+    if hold { let _ = sink().call_json<str, bool>("enter", batch.queue)? }
+    let failed = false
+    for i in 0..size {
+        let body = cytra.text_of(batch.messages[i].body.view_of()) ?? ""
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("queue")
+        w.str(batch.queue)
+        w.key("id")
+        w.str(batch.messages[i].id)
+        w.key("body")
+        w.str(body)
+        w.key("attempts")
+        w.u64(batch.messages[i].attempts)
+        w.key("batch_size")
+        w.u64(size)
+        w.key("timestamp")
+        w.i64(batch.messages[i].timestamp_ms)
+        w.key("at")
+        w.i64(cytra.now_ms())
+        w.key("node")
+        w.str(cytra.env("CYTRA_NODE_ID")? ?? "")
+        w.end_object()
+        let _ = sink().call("record", w.finish())?
+        if body.starts_with("slow") { wait(1500) }
+        if batch.queue.ends_with("-dlq") {
+            batch.messages[i].ack()
+        } else if body.starts_with("retry") {
+            batch.messages[i].retry(.None)
+        } else if body.starts_with("throw") {
+            // Left unsettled: the failed handler retries it.
+            failed = true
+        } else {
+            batch.messages[i].ack()
+        }
+    }
+    if hold {
+        wait(600)
+        let _ = sink().call_json<str, bool>("leave", batch.queue)?
+    }
+    if failed { fail cytra.error("deliberate consumer failure") }
+}
+
+fn status_json(s: cytra.InstanceInfo) -> cytra.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("status")
+    w.str(s.status)
+    w.key("error")
+    match s.error { .Some(e) => w.str(e), .None => w.null() }
+    w.end_object()
+    let head = w.finish()
+    // The output is JSON already.
+    cytra.Response.json("${head[0..head.len() - 1]},\"output\":${s.output ?? "null"}}")
+}
+
+fn worker(req: cytra.Request) -> cytra.Response needs { cytra.Host } fails { cytra.Error } {
+    let s = req.segments()
+    let empty = req.body.len() == 0
+    if s.len() == 1 && s[0] == "sink" { return sink().fetch(cytra.Request.get("/"))? }
+    if s.len() == 2 && req.method == "POST" {
+        match s[0] {
+            "send" => {
+                let delay = match req.query("delay") { .Some(d) => (try std.num.parse_u64(d)).ok(), .None => Option<u64>.None }
+                cytra.queue(s[1]).send([req.body.clone()], delay)?
+                return cytra.Response.new(202, "queued")
+            }
+            "send-batch" => {
+                let bodies: Vec<std.bytes.Bytes> = []
+                for b in cytra.decode<Vec<str>>(req.body.view_of())? { bodies.push(cytra.owned(b)) }
+                cytra.queue(s[1]).send(bodies)?
+                return cytra.Response.new(202, "queued")
+            }
+            "wf" => {
+                let params = if empty { cytra.owned("{}") } else { req.body.clone() }
+                return match try cytra.workflow(s[1]).create(req.query("id") ?? "", params.view_of()) {
+                    .Ok(id) => cytra.Response.text(id)
+                    .Err(e) => cytra.Response.new(409, e.message)
+                }
+            }
+            _ => {}
+        }
+    }
+    if s.len() < 3 { return cytra.Response.not_found() }
+    let wf = cytra.workflow(s[1])
+    if s[0] == "wf-find" { return cytra.Response.text(match wf.status(s[2])? { .Some(i) => i.status.clone(), .None => "none" }) }
+    if s[0] != "wf" { return cytra.Response.not_found() }
+    let .Some(info) = wf.status(s[2])? else { return cytra.Response.new(404, "workflow instance not found") }
+    if s.len() == 3 { return status_json(info) }
+    let done = if s.len() == 5 && s[3] == "event" {
+        let payload = if empty { cytra.owned("null") } else { req.body.clone() }
+        try wf.send_event(s[2], s[4], payload.view_of())
+    } else {
+        match s[3] {
+            "pause" => try wf.pause(s[2])
+            "resume" => try wf.resume(s[2])
+            "terminate" => try wf.terminate(s[2])
+            _ => return cytra.Response.not_found()
+        }
+    }
+    match done { .Ok(_) => cytra.Response.text(if s.len() == 5 { "sent" } else { "ok" }), .Err(e) => cytra.Response.new(409, e.message) }
+}
+
+pub struct App {}
+impl cytra.State for App { fn close(move s: App) {} }
+
+fn App.handle(app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+    match event {
+        .Fetch(req) => cytra.reply(worker(req)?)
+        .Actor(e) => if e.kind is .Drop { cytra.done() } else { sink_event(e.kind)? }
+        .Queue(b) => {
+            let batch = b.clone()
+            let outcome = try consume(mut batch)
+            cytra.settle(batch, outcome)
+        }
+        .Workflow { class, event: ev, steps } => {
+            let step = cytra.Step.new(steps)
+            match class {
+                "SignupFlow" => signup(ev, mut step)?
+                "ApprovalFlow" => approval(ev, mut step)?
+                _ => fail cytra.error("no workflow class $class")
+            }
+        }
+        _ => fail cytra.error("not handled")
+    }
+}
+
+fn on_event(app: App, link: cytra.Link, event: cytra.Event) -> Result<std.bytes.Bytes, cytra.Error> needs { std.sys.Net, std.sys.Clock } {
+    provide { cytra.Host.Lane(link) } { try app.handle(event) }
+}
+fn lane(move l: cytra.Lane<App>) needs { std.sys.Net, std.sys.Clock } { cytra.run(move l, on_event) }
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        cytra.serve(App {}) { move l, options => std.sys.Thread.spawn(move l, options, { move x => lane(move x) }) }?
+    }
+}

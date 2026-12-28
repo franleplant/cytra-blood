@@ -1,0 +1,170 @@
+/// A chat room on hibernatable WebSockets, with the routes of the Rust version's chat example
+/// that this version supports: no streamed bodies and no outbound WebSockets.
+///
+///   GET  /room/<name>/ws?user=<u>     WebSocket into room <name>
+///   GET  /room/<name>/members         users connected (JSON)
+///   GET  /room/<name>/history         number of stored messages
+///   GET  /room/<name>/closes          close events the room received (JSON)
+///   GET  /fetch-within?url=U&ms=N     a fetch with an N ms timeout: "status=S body=B" or
+///                                     "timeout=<bool> error=E"
+///
+/// Any text on a socket is broadcast as "<user>: <text>"; "/to <user> <text>" goes only to
+/// sockets tagged <user>; "whoami" answers with the connection's attachment; "/nick <name>"
+/// changes it; "/bye" makes the room close the socket. Binary messages are echoed.
+namespace chat
+
+@derive(std.Json) struct Who { user: str, joined_ms: i64 }
+
+pub struct Room {
+    /// In-memory: events handled since this instance was made. It starts over after the room
+    /// left memory or moved.
+    handled: u64 = 0
+}
+
+fn Room.create() -> Room needs { cytra.Host } fails { cytra.Error } {
+    let _ = cytra.storage.sql("CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, user TEXT, text TEXT, at INTEGER)", [])?
+    let _ = cytra.storage.sql("CREATE TABLE IF NOT EXISTS closes(id INTEGER PRIMARY KEY, user TEXT, code INTEGER, clean INTEGER)", [])?
+    Room {}
+}
+
+fn who(s: cytra.Socket) -> Option<Who> {
+    match s.attachment { .Some(a) => (try cytra.decode<Who>(a.view_of())).ok(), .None => .None }
+}
+fn who_is(conn: str) -> Option<Who> needs { cytra.Host } fails { cytra.Error } {
+    match cytra.websocket.get(conn)? { .Some(s) => who(s), .None => .None }
+}
+fn user_of(conn: str) -> str needs { cytra.Host } fails { cytra.Error } {
+    match who_is(conn)? { .Some(w) => w.user.clone(), .None => "" }
+}
+
+fn broadcast(text: str, except: str) needs { cytra.Host } fails { cytra.Error } {
+    for s in cytra.websocket.list(.Some("all"))? { if s.id != except { cytra.websocket.send_text(s.id, text)? } }
+}
+
+fn Room.handle(mut r: Room, kind: cytra.Kind) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+    r.handled += 1
+    match kind {
+        .Fetch(req) => return cytra.reply(fetch(req)?)
+        .SocketMessage { conn, message } => r.message(conn, message)?
+        .SocketClose { conn, code, reason, was_clean } => {
+            let user = user_of(conn)?
+            let _ = cytra.storage.sql("INSERT INTO closes(user, code, clean) VALUES (?, ?, ?)", [.Text(user.clone()), .Int(code.to_i64()), .Int(if was_clean { 1 } else { 0 })])?
+            broadcast("$user left", conn)?
+        }
+        _ => {}
+    }
+    cytra.done()
+}
+
+fn fetch(req: cytra.Request) -> cytra.Response needs { cytra.Host } fails { cytra.Error } {
+    match req.path() {
+        "/ws" => {
+            let user = req.query("user") ?? "anon"
+            let _ = cytra.websocket.accept([user.clone(), "all"], .Some(cytra.encode(Who { user, joined_ms: cytra.now_ms() })))?
+            cytra.Response.status(101)
+        }
+        "/members" => {
+            let users: Vec<str> = []
+            for s in cytra.websocket.list(.None)? { if who(s) is .Some(w) { users.push(w.user.clone()) } }
+            users.sort()
+            cytra.Response.json(std.json.encode(users))
+        }
+        "/history" => cytra.Response.text("${cytra.storage.sql("SELECT count(*) FROM messages", [])?.scalar_i64() ?? 0}")
+        "/closes" => {
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for row in cytra.storage.sql("SELECT user, code, clean FROM closes ORDER BY id", [])?.rows {
+                w.begin_object()
+                w.key("user")
+                row[0].push_json(mut w)
+                w.key("code")
+                row[1].push_json(mut w)
+                w.key("clean")
+                w.bool(row[2].as_i64() == .Some(1))
+                w.end_object()
+            }
+            w.end_array()
+            cytra.Response.json(w.finish())
+        }
+        _ => cytra.Response.not_found()
+    }
+}
+
+fn Room.message(r: Room, conn: str, message: cytra.Message) needs { cytra.Host } fails { cytra.Error } {
+    let .Text(text) = message else { return cytra.websocket.send(conn, message)? }
+    if text == "whoami" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if who_is(conn)? is .Some(x) {
+            w.key("user")
+            w.str(x.user)
+            w.key("joined_ms")
+            w.i64(x.joined_ms)
+        }
+        w.key("handled")
+        w.u64(r.handled)
+        w.end_object()
+        return cytra.websocket.send_text(conn, w.finish())?
+    }
+    if text == "/bye" { return cytra.websocket.close(conn, 1000, "bye")? }
+    if text.starts_with("/nick ") {
+        let .Some(w) = who_is(conn)? else { fail cytra.error("no attachment") }
+        return cytra.websocket.set_attachment(conn, .Some(cytra.encode(Who { user: text[6..text.len()].clone(), joined_ms: w.joined_ms })))?
+    }
+    let user = user_of(conn)?
+    if text.starts_with("/to ") {
+        let rest = text[4..text.len()].clone()
+        let space = rest.find(" ") ?? rest.len()
+        let body = if space < rest.len() { rest[space + 1..rest.len()].clone() } else { "" }
+        for peer in cytra.websocket.list(.Some(rest[0..space].clone()))? { cytra.websocket.send_text(peer.id, "$user (private): $body")? }
+        return
+    }
+    let _ = cytra.storage.sql("INSERT INTO messages(user, text, at) VALUES (?, ?, ?)", [.Text(user.clone()), .Text(text.clone()), .Int(cytra.now_ms())])?
+    broadcast("$user: $text", "")?
+}
+
+fn worker(req: cytra.Request) -> cytra.Response needs { cytra.Host } fails { cytra.Error } {
+    let segs = req.segments()
+    if segs.len() == 3 && segs[0] == "room" {
+        let query = req.url[req.url.find("?") ?? req.url.len()..req.url.len()].clone()
+        return cytra.actor("Room", segs[1]).fetch(cytra.Request { url: "/${segs[2]}$query", ..req.clone() })?
+    }
+    if segs.len() == 1 && segs[0] == "fetch-within" {
+        let ms = std.num.parse_u64(req.query("ms") ?? "1000") ?? 1000
+        return match try cytra.fetch(cytra.Request.get(req.query("url") ?? ""), .Some(ms)) {
+            .Ok(r) => cytra.Response.text("status=${r.status} body=${r.body_text()?}")
+            .Err(e) => cytra.Response.text("timeout=${e.is_timeout()} error=${e.message}")
+        }
+    }
+    cytra.Response.not_found()
+}
+
+pub struct App { rooms: cytra.Instances<Room> }
+impl cytra.State for App {
+    fn close(move s: App) {
+        let App { rooms } = move s
+        cytra.Instances.close(move rooms)
+    }
+}
+
+fn App.handle(app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+    match event {
+        .Fetch(req) => cytra.reply(worker(req)?)
+        .Actor(e) => match e.id.class {
+            "Room" => cytra.on(app.rooms, e, { _id => Room.create()? }, { mut r, kind => r.handle(kind)? })?
+            _ => fail cytra.error("no actor class ${e.id.class}")
+        }
+        _ => fail cytra.error("not handled")
+    }
+}
+
+fn on_event(app: App, link: cytra.Link, event: cytra.Event) -> Result<std.bytes.Bytes, cytra.Error> needs { std.sys.Net, std.sys.Clock } {
+    provide { cytra.Host.Lane(link) } { try app.handle(event) }
+}
+fn lane(move l: cytra.Lane<App>) needs { std.sys.Net, std.sys.Clock } { cytra.run(move l, on_event) }
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        cytra.serve(App { rooms: cytra.Instances.new() }) { move l, options => std.sys.Thread.spawn(move l, options, { move x => lane(move x) }) }?
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "chat"
+    version: "0.1.0"
+    entry: "chat.main"
+    deps: [
+        Dep { name: "cytra", caps: [.Clock, .Env, .Net, .Scheduler] }
+    ]
+}
