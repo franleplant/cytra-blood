@@ -5,6 +5,8 @@
 ///
 /// --migrate is for the Rust version, where `cytra d1 migrations apply` is a command.
 ///
+/// --s3-slow-down N makes the bucket refuse every Nth request, which nodes should not mind.
+///
 /// --tls puts the bucket behind https, for a version that takes its authorities from SSL_CERT_FILE;
 /// it needs the `openssl` program. The Rust version has its own list, so --tls and the suite `tls`
 /// are not for it.
@@ -52,6 +54,7 @@ pub fn main() -> u8 {
             s3_memory: args.contains("--s3-memory"), s3_log: args.contains("--s3-log"),
             tls: args.contains("--tls"),
             migrate: args.contains("--migrate"),
+            s3_slow_down: std.num.parse_u64(flag("--s3-slow-down", "0")) ?? 0,
             s3_delay_ms: std.num.parse_u64(flag("--s3-delay-ms", "0")) ?? 0
         }
         if mode == "check" {

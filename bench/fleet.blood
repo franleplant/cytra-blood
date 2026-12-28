@@ -16,6 +16,8 @@ pub struct Options {
     /// Keeps the bucket in memory, which takes the disk's speed out of a measurement.
     s3_memory: bool = false
     s3_log: bool = false
+    /// The bucket refuses every Nth request with "slow down".
+    s3_slow_down: u64 = 0
     /// The bucket speaks https, with a certificate that the nodes are told to trust.
     tls: bool = false
     ttl_ms: u64 = 3000
@@ -70,7 +72,7 @@ fn Fleet.environment(f: Fleet) -> Vec<str> needs { std.sys.Env } {
     }
     set(mut all, "CYTRA_REGION=us-east-1")
     set(mut all, "AWS_ACCESS_KEY_ID=local")
-    set(mut all, "AWS_SECRET_ACCESS_KEY=local")
+    set(mut all, "AWS_SECRET_ACCESS_KEY=local-secret")
     set(mut all, "CYTRA_TTL_MS=${f.o.ttl_ms}")
     for v in f.env { set(mut all, v) }
     all
@@ -94,14 +96,28 @@ pub fn Fleet.open(o: Options, env: Vec<str>) -> Fleet needs { std.sys.Process, s
     let args: Vec<str> = ["--data", "${o.dir}/s3", "--listen", "127.0.0.1:${o.port}", "--bucket", "fleet", "--delay-ms", "${o.s3_delay_ms}"]
     if o.s3_memory { args.push("--memory") }
     if o.s3_log { args.push("--log") }
+    if o.s3_slow_down > 0 { args.push("--slow-down"); args.push("${o.s3_slow_down}") }
     if o.tls {
         if (try bucket_certificate(o.dir)) is .Err(e) { Fleet.close(move f); fail e.clone() }
         for a in ["--cert", "${o.dir}/bucket.pem", "--key", "${o.dir}/bucket.key"] { args.push(a.clone()) }
     }
     let started = try f.spawn(0, o.s3, args)
     if started is .Err(e) { Fleet.close(move f); fail e }
-    let _ = wait_port(o.port, 5000)
+    if (try f.wait_bucket()) is .Err(e) { Fleet.close(move f); fail e }
     f
+}
+
+/// Other S3 servers than ours make the bucket only after they listen.
+fn Fleet.wait_bucket(f: Fleet) needs { std.sys.Process, std.sys.Env, std.sys.Net } fails { Bad } {
+    let _ = wait_port(f.o.port, 20_000)
+    let cmd = std.sys.command(f.o.cytra)
+    cmd.args = ["cells"]
+    cmd.env = .Some(f.environment())
+    for _try in 0..50 {
+        if (try tool(cmd)) is .Ok(_) { return }
+        pause(200)
+    }
+    let _ = tool(cmd)?
 }
 
 pub fn Fleet.close(move f: Fleet) needs { std.sys.Process } {

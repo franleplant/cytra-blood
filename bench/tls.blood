@@ -87,8 +87,11 @@ pub fn https(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, 
     f.kill(1)
     r.ok("another node reads it back", eventually(20_000) { post(f.public(2), "/counter/x/inc", "").body == "2" }, "no answer of 2")
     let q = f.public(2)
-    r.reply("an actor fetches https", get(q, "/counter/x/fetch?url=https://localhost:$good/fleet/none"), 200, "404")
-    r.reply("an actor fetches https by address", get(q, "/counter/x/fetch?url=https://127.0.0.1:$good/fleet/none"), 200, "404")
+    for host in ["localhost", "127.0.0.1"] {
+        // A bucket that checks signatures answers 403.
+        let got = get(q, "/counter/x/fetch?url=https://$host:$good/fleet/none")
+        r.ok("an actor fetches https from $host", got.status == 200 && (got.body == "404" || got.body == "403"), "${got.status} ${got.body}")
+    }
     for i in 0..bad_ones.len() {
         let got = get(q, "/counter/x/fetch?url=https://localhost:${good + 30 + i.to_u16()}/fleet/none")
         r.ok("an actor's fetch is refused with certificate: ${bad_ones[i].0}", got.status == 500 && got.body.contains(bad_ones[i].1), "${got.status} ${got.body}")

@@ -2,9 +2,11 @@
 /// so keep it on loopback.
 ///
 ///   local_s3 --data DIR --listen 127.0.0.1:9000 --bucket NAME [--memory] [--delay-ms N] [--log]
+///            [--slow-down N]
 ///            [--cert CHAIN.pem --key KEY.pem]
 ///
 /// With a certificate it speaks https. `--memory` keeps objects in memory, `--delay-ms` answers later, as a distant bucket would, and
+/// `--slow-down` refuses every Nth request, as Amazon S3 does when it gets too many, and
 /// `--log` prints every request.
 namespace local_s3
 
@@ -14,15 +16,18 @@ pub struct Site {
     secure: bool
     tls: Mutex<Vec<tls.TlsServer>>
     delay_ms: i64
+    /// Every request with a number divisible by this is refused; 0 refuses none.
+    slow_down: u64
+    seen: Atomic<u64>
     log: bool
 }
 pub linear struct Client { site: Shared<Site>, fd: std.os.Fd }
 
-fn Site.open(data: str, cert: str, key: str, delay_ms: i64) -> Site needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Error, tls.ServerConfigError } {
+fn Site.open(data: str, cert: str, key: str, delay_ms: i64, slow_down: u64) -> Site needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Error, tls.ServerConfigError } {
     let args = std.os.args()
     let own = identity(cert, key)?
     match move try Store.open(data, args.contains("--memory")) {
-        .Ok(store) => Site { store: move store, secure: cert != "", tls: Mutex.new(move own), delay_ms, log: args.contains("--log") }
+        .Ok(store) => Site { store: move store, secure: cert != "", tls: Mutex.new(move own), delay_ms, slow_down, seen: Atomic.new(0u64), log: args.contains("--log") }
         .Err(e) => {
             own.drain_with({ move t => t.close() })
             fail e
@@ -62,6 +67,7 @@ fn error_response(e: Error) -> web.Response {
         .NoKey => (404, "NoSuchKey")
         .Precondition => (412, "PreconditionFailed")
         .BadRange => (416, "InvalidRange")
+        .SlowDown => (503, "SlowDown")
         .Bad(_) => (400, "InvalidRequest")
         .Io(_) => (500, "InternalError")
     }
@@ -207,15 +213,16 @@ fn handle(s: Store, q: web.Request) -> (web.Response, u64) needs { std.sys.Fs, s
 }
 
 /// `delay_ms` stands for the distance to a real object store.
-fn serve_conn(s: Store, mut c: web.Conn, delay_ms: i64, log: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { web.Error } {
+fn serve_conn(s: Site, mut c: web.Conn) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { web.Error } {
     while true {
         let got = c.read_request() catch { web.Error.Closed => return, _ => ? }
-        if log { std.sys.Stdio.eprintln("${got.msg.method} ${got.msg.url} ${got.msg.body.len()}") }
-        if delay_ms > 0 {
+        if s.log { std.sys.Stdio.eprintln("${got.msg.method} ${got.msg.url} ${got.msg.body.len()}") }
+        if s.delay_ms > 0 {
             let never = std.sync.Semaphore.new(0)
-            let _ = never.acquire_timeout(1, std.time.Duration { ns: delay_ms * 1_000_000 })
+            let _ = never.acquire_timeout(1, std.time.Duration { ns: s.delay_ms * 1_000_000 })
         }
-        let (r, length) = handle(s, got.msg) catch { e => (error_response(e), 0u64) }
+        let refuse = s.slow_down > 0 && s.seen.fetch_add(1, .AcqRel) % s.slow_down == s.slow_down - 1
+        let (r, length) = if refuse { (error_response(Error.SlowDown), 0u64) } else { handle(s.store, got.msg) catch { e => (error_response(e), 0u64) } }
         c.write_response(r, got.msg.method == "HEAD", length, got.close)?
         if got.close { return }
     }
@@ -230,7 +237,7 @@ fn client_main(move a: Client) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll,
                 let seed = web.fresh_seed()?
                 c.accept_tls(Mutex.with(s.tls, { v => v[0].handshake(seed) }))?
             }
-            serve_conn(s.store, mut c, s.delay_ms, s.log)?
+            serve_conn(s, mut c)?
         } catch { _ => () }
     })
     web.Conn.close(move c)
@@ -251,7 +258,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, Error, tls.ServerConfigErr
         let listen = flag("--listen", "127.0.0.1:9000")
         let cert = flag("--cert", "")
         let delay_ms = std.num.parse_i64(flag("--delay-ms", "0")) ?? 0
-        let opened = Site.open(data, cert, flag("--key", ""), delay_ms)?
+        let opened = Site.open(data, cert, flag("--key", ""), delay_ms, std.num.parse_u64(flag("--slow-down", "0")) ?? 0)?
         let bucket = flag("--bucket", "")
         if bucket.len() > 0 { opened.store.create_bucket(bucket) catch { e => std.sys.Stdio.eprintln("bucket: $e") } }
         let site = Shared.new(move opened)

@@ -139,10 +139,19 @@ done
 blood build bench.main --release -o bin/bench
 bin/bench check
 bin/bench check tls    # https, with good and bad certificates; needs the openssl program
+bin/bench check --s3-slow-down 5    # the bucket refuses one request in five, as S3 does when busy
+
+# The same with the bucket in somebody else's server
+go install github.com/minio/minio@latest && bin/bench check --tls --s3 bench/emulators/minio.sh
+pip install 'moto[server,s3]' && bin/bench check --tls --s3 bench/emulators/moto.sh
 ```
 
 This starts fleets of one to three nodes and tests them from outside, with `kill -9` and paused
 nodes under load. The same checks run on the Rust version; see [the comparison](docs/comparison.md).
+
+[Moto](https://github.com/getmoto/moto) emulates AWS but accepts any signature;
+[MinIO](https://github.com/minio/minio) checks them. All suites pass on both. Amazon S3 itself has
+only been asked for its certificate and for the answer to a wrong key.
 
 ## What is missing
 
@@ -151,7 +160,6 @@ Compared with the Rust version:
 - **Acknowledgement from other nodes' disks** (the "fleet proof"). Here every write waits for the
   bucket.
 - TLS 1.2: `https://` works only with servers that speak TLS 1.3, as Amazon S3 does.
-- Retrying when the bucket answers "slow down": the request that needed it fails.
 - Streamed request and response bodies: bodies are buffered, up to 64 MiB.
 - WebSocket connections that an actor opens itself.
 - Restoring a large actor page by page: here an actor is downloaded whole before its first event.

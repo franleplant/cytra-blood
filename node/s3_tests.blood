@@ -24,9 +24,22 @@ test "requests are signed as Amazon's documentation and SDK do" {
     }
 }
 
+test "a conditional write is only sent again when the bucket did nothing" {
+    assert passing(503, true) && passing(503, false) && passing(500, false)
+    assert !passing(500, true) && !passing(412, true) && !passing(403, false) && !passing(200, false)
+}
+
 test "URLs split into scheme, host and path" {
     assert split_url("https://a.test:8443/x/y?z=/1") == .Some((true, "a.test:8443", "/x/y?z=/1"))
     assert split_url("http://a.test?z=/1") == .Some((false, "a.test", "/?z=/1"))
     assert split_url("https://a.test") == .Some((true, "a.test", "/"))
     assert split_url("ftp://a.test/") is .None
+}
+
+test "names in a listing are read whichever way the server escapes them" {
+    let names = "<Key>a&#34;b&quot;c&#39;d&#x27;e&apos;</Key><Key>&amp;lt;&lt;&#xfc;&#26085;</Key><Key>a&b;&#0;</Key>"
+    let at: u64 = 0
+    assert tag(names, "Key", mut at) == .Some("a\"b\"c'd'e'")
+    assert tag(names, "Key", mut at) == .Some("&lt;<ü日")
+    assert tag(names, "Key", mut at) == .Some("a&b;&#0;")
 }

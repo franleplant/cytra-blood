@@ -6,7 +6,7 @@ namespace local_s3
 pub struct Meta { etag: str, size: u64, modified_ms: i64 }
 pub struct Object { meta: Meta, body: std.bytes.Bytes }
 
-@derive(std.Show) pub enum Error { NoBucket, NoKey, Precondition, BadRange, Io(str), Bad(str) }
+@derive(std.Show) pub enum Error { NoBucket, NoKey, Precondition, SlowDown, BadRange, Io(str), Bad(str) }
 
 struct Bucket { name: str, objects: std.BTreeMap<str, Meta> = std.BTreeMap.new() }
 

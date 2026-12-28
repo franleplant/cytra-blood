@@ -35,6 +35,8 @@ What this does and does not show:
 - `tls` is not run on the Rust version because it accepts only the public authorities that are built
   into it, and the checks make their own. The Blood version also passes the other seven suites with
   its bucket behind https (`--tls`).
+- The Blood version also passes every suite with its bucket in Moto and in MinIO, over https, and with
+  a `local_s3` that refuses one request in five.
 - `sandbox` is not run on the Rust version because its attacks use the interface of the Blood version's
   modules. In both versions a crash in application code ends one WebAssembly instance.
 
