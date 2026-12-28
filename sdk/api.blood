@@ -117,6 +117,13 @@ pub fn env(name: str) -> Option<str> needs { Host } fails { Error } {
     }
 }
 pub fn now_ms() -> i64 needs { Host } { Host.now_ms() }
+/// Waits. The time counts toward the event's 30 seconds, and the actor takes no other event meanwhile;
+/// for longer waits set an alarm.
+pub fn sleep(ms: u64) needs { Host } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(ms)
+    let _ = Host.call(cytra.op.SLEEP, b)?
+}
 pub fn log(message: str) needs { Host } fails { Error } { let _ = Host.call(cytra.op.LOG, cytra.args.one(message))? }
 
 /// An outbound HTTP request; `req.url` is absolute. `timeout_ms` covers the whole response.

@@ -1,6 +1,6 @@
 {
   "name": "queues-workflows",
-  "main": "../../bin/queues_workflows",
+  "main": "../../bin/queues_workflows.wasm",
   "queues": {
     "producers": [
       { "binding": "JOBS", "queue": "jobs" },

@@ -1,7 +1,7 @@
 {
   "name": "counter",
-  "main": "../../bin/counter",
-  "build": "blood build counter.main -o ../../bin/counter",
+  "main": "../../bin/counter.wasm",
+  "build": "BLOOD_CPU=-mno-simd128 blood build counter.event --release --target wasm32-unknown-unknown --emit cdylib -o ../../bin/counter.wasm",
   "vars": { "GREETING_TARGET": "blood actors" },
   "kv_namespaces": [{ "binding": "CACHE", "id": "cache" }],
   "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }]

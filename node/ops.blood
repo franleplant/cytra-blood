@@ -24,6 +24,12 @@ fn Node.host_call(n: Node, mut ctx: Ctx, code: u8, args: [u8], event: [u8]) -> s
         }
         cytra.op.STEP_BEGIN | cytra.op.STEP_DONE | cytra.op.STEP_FAILED | cytra.op.STEP_SLEEP | cytra.op.STEP_WAIT => n.step_call(mut ctx, code, args)?
         cytra.op.VAR => n.variable(args)?
+        cytra.op.SLEEP => {
+            let r = cytra.wire.Reader {}
+            let ms = r.u64(args) catch { _ => fail malformed() }
+            pause(std.num.min(ms, n.options.event_timeout_ms.to_u64()).to_i64())
+            cytra.done()
+        }
         cytra.op.LOG => {
             let r = cytra.wire.Reader {}
             log(r.str(args) catch { _ => fail malformed() })

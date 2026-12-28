@@ -142,9 +142,8 @@ fn tally(id: cytra.ActorId) -> cytra.Response needs { cytra.Host } fails { cytra
 }
 
 pub struct App {}
-impl cytra.State for App { fn close(move s: App) {} }
 
-fn App.handle(app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+fn App.handle(mut app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
     match event {
         .Fetch(req) => cytra.reply(worker(req)?)
         .Actor(e) => match e.kind {
@@ -155,13 +154,10 @@ fn App.handle(app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Hos
     }
 }
 
-fn on_event(app: App, link: cytra.Link, event: cytra.Event) -> Result<std.bytes.Bytes, cytra.Error> needs { std.sys.Net, std.sys.Clock } {
-    provide { cytra.Host.Lane(link) } { try app.handle(event) }
-}
-fn lane(move l: cytra.Lane<App>) needs { std.sys.Net, std.sys.Clock } { cytra.run(move l, on_event) }
+@export("cytra_open") pub fn open() -> u64 { cytra.open(App {}) }
 
-pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, std.sys.Threads.Live } {
-        cytra.serve(App {}) { move l, options => std.sys.Thread.spawn(move l, options, { move x => lane(move x) }) }?
-    }
+@export("cytra_event") pub fn event(app: u64, code: u32, size: u32) {
+    provide { cytra.Sandbox } { provide { cytra.Host.Node } {
+        cytra.run<App>(app, code, size) { mut a, e => try a.handle(e) }
+    } }
 }

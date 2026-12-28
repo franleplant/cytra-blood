@@ -28,7 +28,7 @@ namespace cytra_node
 
 @derive(std.Json) pub struct Config {
     name: str = "app"
-    /// The program, relative to the config file.
+    /// The program, a WebAssembly module, relative to the config file.
     main: str = ""
     build: str = ""
     vars: Map<str, str> = Map.new()
@@ -47,7 +47,7 @@ namespace cytra_node
 /// `deploy/current.json`.
 @derive(std.Json) pub struct Deployment {
     version: str = ""
-    /// The digest of the program, a native executable.
+    /// The digest of the program as translated for the sandbox.
     program: str = ""
     config: Config = Config {}
     assets: Vec<Asset> = []

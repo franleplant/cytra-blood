@@ -118,6 +118,22 @@ pub fn Fleet.deploy(f: Fleet, example: str, changes: Vec<(str, str)>) needs { st
     let _ = tool(cmd)?
 }
 
+/// Builds and deploys hostile/hostile.c, which lies beside the examples.
+pub fn Fleet.deploy_hostile(f: Fleet) needs { std.sys.Process, std.sys.Env } fails { Bad } {
+    let source = "${f.o.examples}/../bench/hostile"
+    let dir = "${f.o.dir}/hostile"
+    let copy = std.sys.command("cp")
+    copy.args = ["-r", source.clone(), dir.clone()]
+    let _ = tool(copy)?
+    let cc = std.sys.command(std.sys.Env.var("BLOOD_CC") ?? "clang")
+    cc.args = ["--target=wasm32", "-O1", "-nostdlib", "-mbulk-memory", "-Wl,--no-entry", "-o", "$dir/hostile.wasm", "$dir/hostile.c"]
+    let _ = tool(cc)?
+    let cmd = std.sys.command(f.o.cytra)
+    cmd.args = ["deploy", dir]
+    cmd.env = .Some(f.environment())
+    let _ = tool(cmd)?
+}
+
 /// Applies the migrations of a deployed example, for a build that has a command for it.
 pub fn Fleet.migrate(f: Fleet, example: str, binding: str) needs { std.sys.Process, std.sys.Env } fails { Bad } {
     if !f.o.migrate { return }

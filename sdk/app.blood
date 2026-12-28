@@ -15,7 +15,7 @@ pub enum Event {
     Workflow { class: str, event: WorkflowEvent, steps: Map<str, StepResult> }
 }
 
-pub struct ActorEvent { id: ActorId, activation: u64, kind: Kind }
+pub struct ActorEvent { id: ActorId, kind: Kind }
 /// What happened to the actor.
 pub enum Kind {
     Fetch(Request)
@@ -26,39 +26,23 @@ pub enum Kind {
     SocketMessage { conn: str, message: Message }
     /// The client closed the connection, or it was lost (code 1006).
     SocketClose { conn: str, code: u16, reason: str, was_clean: bool }
-    /// The actor left this node. `on` handles it.
-    Drop
 }
 
-/// The resident instances of one actor class. An instance is in-memory state: it lives while the
-/// actor is resident and is made again after an eviction, a move or a failed event. Durable state
-/// belongs in `cytra.storage`.
-pub struct Instances<T> { live: Mutex<Map<u64, T>> }
-pub fn Instances.new<T: std.Portable + std.Storable>() -> Instances<T> { Instances<T> { live: Mutex.new(Map.new()) } }
-
-pub fn Instances.close<T: std.Portable + std.Storable>(move all: Instances<T>) {
-    let Instances { live } = move all
-    let _ = Mutex.into_inner(move live)
-}
+/// The in-memory state of this sandbox's actor, if it is of this class. It lives while the actor is resident and is made
+/// again after an eviction, a move or a failed event. Durable state belongs in `cytra.storage`.
+pub struct Instances<T> { live: Vec<T> = [] }
+pub fn Instances.new<T: std.Storable>() -> Instances<T> { Instances<T> {} }
 
 /// Runs an event on its actor. One instance exists per id, fleet-wide, and its events run one at
-/// a time. `create` makes the instance when the activation has none in memory. A re-entrant event
-/// finds the instance taken by the outer one and gets a second.
-pub fn on<T: std.Portable + std.Storable>(
-    all: Instances<T>, event: ActorEvent,
+/// a time. `create` makes the instance when there is none in memory. A re-entrant event runs in
+/// another sandbox, with an instance of its own.
+pub fn on<T: std.Storable>(
+    mut all: Instances<T>, event: ActorEvent,
     create: ActorId -> T from { create } fails E,
     handle: (mut T, Kind) -> std.bytes.Bytes from { handle } fails E,
 ) -> std.bytes.Bytes fails E {
-    let key = event.activation
-    let taken = Mutex.with(all.live, { mut m => m.remove(key) })
-    if event.kind is .Drop { return done() }
-    let actor: T = match move taken {
-        .Some(a) => a
-        .None => create(event.id)?
-    }
-    let out = handle(mut actor, event.kind)?
-    Mutex.with(all.live, { mut m => m.insert(key, actor) })
-    out
+    if all.live.len() == 0 { all.live.push(create(event.id)?) }
+    handle(mut all.live[0], event.kind)?
 }
 
 pub fn reply(r: Response) -> std.bytes.Bytes {

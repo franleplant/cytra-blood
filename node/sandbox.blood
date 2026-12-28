@@ -1,0 +1,206 @@
+/// The sandbox process, `cytra sandbox SOCKET MODULE LIMIT_MS`, which runs the application. The node
+/// starts it and talks to it over lanes.
+///
+/// An application is a WebAssembly module. `cytra deploy` has wasm2c translate it to C, in which every
+/// access to memory stays inside the module's own and every indirect call is checked, and compiles
+/// that to a library (`translate`). Each resident actor gets an instance: its own 128 MiB of address
+/// space at most, no system calls, and as its only way out the host calls in `cytra.op`, which the
+/// node answers. `sandbox/runtime.c` recovers from an instance's faults and interrupts one that runs
+/// for too long; either ends that instance only.
+namespace cytra_node
+
+shareable extern service Runtime {
+    fn load(path: std.ffi.CStr, codes: [u8], limit_ms: i64) -> i32 = "cytra_sandbox_load"
+    fn lane_open(fd: i32) -> i32 = "cytra_sandbox_lane_open"
+    fn lane_close() = "cytra_sandbox_lane_close"
+    fn open(mut why: i32) -> u64 = "cytra_sandbox_open"
+    fn run(instance: u64, code: u32, body: [u8]) -> i32 = "cytra_sandbox_run"
+    fn borrow(mut why: i32) -> u64 = "cytra_sandbox_borrow"
+    fn give_back(instance: u64) = "cytra_sandbox_return"
+    fn free(instance: u64) = "cytra_sandbox_free"
+    fn self_path(mut out: [u8]) -> std.ffi.CSize = "cytra_sandbox_self"
+    fn text(which: u32, mut out: [u8]) -> std.ffi.CSize = "cytra_sandbox_text"
+}
+
+/// The instances of resident actors, by activation. An instance is out of the map while it runs.
+struct Actors { live: Mutex<Map<u64, u64>> }
+
+linear struct SandboxLane { actors: Shared<Actors>, link: Link }
+
+/// Why an instance ended; the numbers are runtime.c's, up to 31 those of wasm2c.
+fn crash_reason(why: i32) -> str {
+    match why {
+        1 => "access outside its memory"
+        2 => "integer overflow"
+        3 => "division by zero"
+        4 => "invalid number conversion"
+        5 => "it trapped"
+        6 => "invalid indirect call"
+        9 => "stack overflow"
+        32 => "it ran for too long"
+        33 => "a call that the sandbox does not allow"
+        34 => "it returned without an answer"
+        35 => "out of memory"
+        _ => "trap $why"
+    }
+}
+
+/// The activation in an actor's event.
+fn activation_of(code: u8, body: [u8]) -> Option<u64> {
+    match code {
+        cytra.op.EV_WORKER | cytra.op.EV_SCHEDULED | cytra.op.EV_QUEUE | cytra.op.EV_WORKFLOW => .None
+        _ => {
+            let r = cytra.wire.Reader {}
+            (try r.u64(body)).ok()
+        }
+    }
+}
+
+fn take_instance(actors: Actors, activation: Option<u64>) -> Option<u64> {
+    let .Some(a) = activation else { return .None }
+    Mutex.with(actors.live, { mut m => m.remove(a) })
+}
+
+/// Runs one event. Fails when the lane is broken.
+fn run_sandboxed(actors: Actors, fd: std.os.Fd, code: u8, body: [u8], mut tx: std.bytes.Bytes) needs { Runtime, std.sys.Net } fails { cytra.Error } {
+    let activation = activation_of(code, body)
+    let known = take_instance(actors, activation)
+    if code == cytra.op.EV_DROP {
+        if known is .Some(i) { Runtime.free(i) }
+        return
+    }
+    let why: i32 = 0
+    let instance = known ?? if activation is .Some(_) { Runtime.open(mut why) } else { Runtime.borrow(mut why) }
+    if instance != 0 {
+        why = Runtime.run(instance, code.to_u32(), body)
+        if why == 0 && activation is .Some(a) {
+            // A re-entrant event may have left another instance here.
+            let other = Mutex.with(actors.live, { mut m =>
+                let other = m.remove(a)
+                m.insert(a, instance)
+                other
+            })
+            if other is .Some(i) { Runtime.free(i) }
+        } else if why == 0 {
+            Runtime.give_back(instance)
+        } else {
+            Runtime.free(instance)
+        }
+    }
+    if why == -2 { fail cytra.error("lane closed") }
+    if why <= 0 { return }
+    tx.clear()
+    push_frame(mut tx, cytra.op.CRASHED, std.bytes.of_str(crash_reason(why)))
+    std.sys.Net.send(fd, tx.view_of()) catch { _ => fail cytra.error("lane closed") }
+}
+
+fn sandbox_lane(move l: SandboxLane) needs { Runtime, std.sys.Net } {
+    let SandboxLane { actors, link } = move l
+    if Runtime.lane_open(link.fd.borrow().raw_fd()) != 0 {
+        Shared.with(actors, { all =>
+            Mutex.with(link.io, { mut io =>
+                while true {
+                    let code = io.receive(link.fd) catch { cytra.Error { .. } => break }
+                    let done = try run_sandboxed(all, link.fd, code, io.rx.view_of()[io.from..io.to], mut io.tx)
+                    if done is .Err(_) { break }
+                }
+            })
+        })
+        Runtime.lane_close()
+    }
+    Link.close(move link)
+    release_actors(move actors)
+}
+
+/// The process ends with its last lane, so what is still resident needs no freeing.
+fn release_actors(move a: Shared<Actors>) {
+    Shared.release_with(move a, { move all =>
+        let Actors { live } = move all
+        let _ = Mutex.into_inner(move live)
+    })
+}
+
+fn call_codes() -> Vec<u8> {
+    let out: Vec<u8> = [cytra.op.DONE_OK, cytra.op.DONE_ERR, cytra.op.REPLY_OK]
+    for c in cytra.op.FIRST_CALL..=cytra.op.LAST_CALL {
+        out.push(c)
+        out.push(if cytra.op.is_oneway(c) { 1 } else { 0 })
+    }
+    out
+}
+
+/// Serves the node until it goes away. The first connection carries control bytes: for each one the
+/// sandbox connects once more, and that connection is a lane with a thread of its own.
+fn serve_sandbox(socket: str, module: str, limit_ms: i64) needs { Runtime, std.sys.Unix, std.sys.Net, std.sys.Threads, std.mem.Arena } fails { std.sys.IoError } {
+    let path = std.ffi.CStr.from_str(module) catch { _ => return }
+    if Runtime.load(path, call_codes(), limit_ms) == 0 { return }
+    let actors = Shared.new(Actors { live: Mutex.new(Map.new()) })
+    defer release_actors(move actors)
+    let control = std.sys.Unix.connect(socket)?
+    defer std.sys.Net.close_quiet(move control)
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    defer threads.drain_with({ move t => std.sys.Thread.join(move t) })
+    let asked = std.bytes.Bytes.new()
+    while true {
+        asked.clear()
+        if std.sys.Net.recv_upto(control, mut asked, 1)? == 0 { return }
+        let fd = std.sys.Unix.connect(socket)?
+        let lane = SandboxLane { actors: actors.share(), link: Link.new(move fd) }
+        match move std.sys.Thread.spawn(move lane, std.sys.Thread.Options { stack_bytes: .Some(4_194_304) }, { move x => sandbox_lane(move x) }) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let SandboxLane { actors: again, link } = move arg
+                Link.close(move link)
+                release_actors(move again)
+            }
+        }
+    }
+}
+
+fn self_path() -> str needs { Runtime } {
+    let out = Vec.filled<u8>(4096, 0)
+    let n = std.ffi.CSize.to_u64(Runtime.self_path(mut out))
+    std.text.from_utf8_slice(out.view_of()[0..n]) ?? ""
+}
+
+fn runtime_text(which: u32) -> Vec<u8> needs { Runtime } {
+    let out = Vec.filled<u8>(65536, 0)
+    out.truncate(std.ffi.CSize.to_u64(Runtime.text(which, mut out)))
+    out
+}
+
+const WASM2C: str = "1.0.34"
+
+fn tool(program: str, args: Vec<str>, hint: str) -> str needs { std.sys.Process } fails { Fail } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => fail failed("$program: $kind. $hint")
+        std.sys.Nonzero { output } => fail failed("$program failed. $hint\n${output.stderr}")
+    }
+    out.stdout.clone()
+}
+
+/// Turns a WebAssembly module into the library that the sandbox loads. `dir` is for its files.
+fn translate(wasm: [u8], dir: str) -> std.bytes.Bytes needs { Runtime, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Fail } {
+    if !(wasm.len() >= 8 && wasm[0] == 0 && wasm[1] == 'a' && wasm[2] == 's' && wasm[3] == 'm') {
+        fail failed("the program is not a WebAssembly module: build it with --target wasm32-unknown-unknown --emit cdylib")
+    }
+    let need = "cytra deploy needs wasm2c $WASM2C, from wabt"
+    let version = tool("wasm2c", ["--version"], need)?.trim().clone()
+    if version != WASM2C { fail failed("found wasm2c $version. $need") }
+    std.sys.Fs.write_atomic("$dir/app.wasm", wasm) catch { e => fail io(e) }
+    std.sys.Fs.write_atomic("$dir/abi.h", runtime_text(0).view_of()) catch { e => fail io(e) }
+    std.sys.Fs.write_atomic("$dir/glue.c", runtime_text(1).view_of()) catch { e => fail io(e) }
+    let _ = tool("wasm2c", ["$dir/app.wasm", "-n", "guest", "--no-debug-names", "--disable-simd", "-o", "$dir/guest.c"], "Build Blood modules with BLOOD_CPU=-mno-simd128: SIMD is not supported.")?
+    let flags: Vec<str> = [
+        "-O2", "-shared", "-fPIC", "-fvisibility=hidden", "-DNDEBUG", "-w", "-Werror=implicit-function-declaration", "-Werror=int-conversion",
+        "-Werror=incompatible-pointer-types", "-ffp-contract=off", "-fno-strict-aliasing", "-fstack-clash-protection",
+        "$dir/guest.c", "$dir/glue.c", "-lm", "-o", "$dir/app.so"
+    ]
+    // macOS refuses undefined symbols without being asked.
+    if self_path().starts_with("/proc/") { flags.push("-Wl,-z,defs") }
+    let _ = tool(std.sys.Env.var("BLOOD_CC") ?? "clang", flags, "The module may import something that the sandbox does not have, or lack cytra_open, cytra_event or memory.")?
+    read_file("$dir/app.so")?
+}

@@ -140,31 +140,22 @@ fn worker(req: cytra.Request) -> cytra.Response needs { cytra.Host } fails { cyt
 }
 
 pub struct App { rooms: cytra.Instances<Room> }
-impl cytra.State for App {
-    fn close(move s: App) {
-        let App { rooms } = move s
-        cytra.Instances.close(move rooms)
-    }
-}
 
-fn App.handle(app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+fn App.handle(mut app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
     match event {
         .Fetch(req) => cytra.reply(worker(req)?)
         .Actor(e) => match e.id.class {
-            "Room" => cytra.on(app.rooms, e, { _id => Room.create()? }, { mut r, kind => r.handle(kind)? })?
+            "Room" => cytra.on(mut app.rooms, e, { _id => Room.create()? }, { mut r, kind => r.handle(kind)? })?
             _ => fail cytra.error("no actor class ${e.id.class}")
         }
         _ => fail cytra.error("not handled")
     }
 }
 
-fn on_event(app: App, link: cytra.Link, event: cytra.Event) -> Result<std.bytes.Bytes, cytra.Error> needs { std.sys.Net, std.sys.Clock } {
-    provide { cytra.Host.Lane(link) } { try app.handle(event) }
-}
-fn lane(move l: cytra.Lane<App>) needs { std.sys.Net, std.sys.Clock } { cytra.run(move l, on_event) }
+@export("cytra_open") pub fn open() -> u64 { cytra.open(App { rooms: cytra.Instances.new() }) }
 
-pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, std.sys.Threads.Live } {
-        cytra.serve(App { rooms: cytra.Instances.new() }) { move l, options => std.sys.Thread.spawn(move l, options, { move x => lane(move x) }) }?
-    }
+@export("cytra_event") pub fn event(app: u64, code: u32, size: u32) {
+    provide { cytra.Sandbox } { provide { cytra.Host.Node } {
+        cytra.run<App>(app, code, size) { mut a, e => try a.handle(e) }
+    } }
 }

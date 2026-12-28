@@ -1,4 +1,4 @@
-/// The messages of a lane: the socket on which the node hands events to the application process.
+/// The messages of a lane: the socket on which the node hands events to the sandbox process.
 /// A lane runs one event at a time. The node sends an event; the application answers with host
 /// calls, each of which the node answers, and then with `DONE_*`. Every message is a `u32` length
 /// and a payload whose first byte is one of these codes.
@@ -14,7 +14,7 @@ pub const EV_QUEUE: u8 = 6
 pub const EV_WORKFLOW: u8 = 7
 pub const EV_WS_MESSAGE: u8 = 8
 pub const EV_WS_CLOSE: u8 = 9
-/// Forget the in-memory instance of an activation. No answer.
+/// Drop the instance of an activation. The sandbox handles it and does not answer.
 pub const EV_DROP: u8 = 10
 pub const REPLY_OK: u8 = 20
 pub const REPLY_ERR: u8 = 21
@@ -22,6 +22,12 @@ pub const REPLY_ERR: u8 = 21
 // Application to node.
 pub const DONE_OK: u8 = 30
 pub const DONE_ERR: u8 = 31
+/// The sandbox stopped the application; the payload says why. Only the sandbox sends this.
+pub const CRASHED: u8 = 32
+
+// The calls. The sandbox lets an application send these codes and no others.
+pub const FIRST_CALL: u8 = 40
+pub const LAST_CALL: u8 = 80
 
 pub const GET: u8 = 40
 pub const PUT: u8 = 41
@@ -63,6 +69,7 @@ pub const WS_CLOSE: u8 = 76
 pub const WS_ATTACH: u8 = 77
 pub const WS_GET: u8 = 78
 pub const WS_LIST: u8 = 79
+pub const SLEEP: u8 = 80
 
 /// Calls the application sends without waiting for an answer. If one fails, the event fails when
 /// its handler returns, so nothing it wrote is kept.

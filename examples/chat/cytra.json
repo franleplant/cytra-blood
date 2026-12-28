@@ -1,4 +1,4 @@
 {
   "name": "chat",
-  "main": "../../bin/chat"
+  "main": "../../bin/chat.wasm"
 }

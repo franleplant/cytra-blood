@@ -5,6 +5,8 @@ namespace cytra_node
 pub struct Options {
     id: str
     data_dir: str
+    /// The path of this program.
+    cytra: str
     /// Where peers reach this node's internal listener.
     advertise: str
     ttl_ms: i64 = 10_000

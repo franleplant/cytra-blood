@@ -1,0 +1,74 @@
+/// A lane: the connection on which the node hands events to the sandbox process. The messages are in
+/// `cytra.op`.
+namespace cytra_node
+
+/// One end of a lane.
+linear struct Link { io: Mutex<LaneIo>, fd: std.os.Fd }
+fn Link.new(move fd: std.os.Fd) -> Link { Link { io: Mutex.new(LaneIo {}), fd: move fd } }
+fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { io, fd } = move l
+    let _ = Mutex.into_inner(move io)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Buffers of one end of a lane.
+struct LaneIo {
+    rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    /// The current message's payload, past its code, is `rx[from..to]`.
+    from: u64 = 0
+    to: u64 = 0
+}
+
+fn push_frame(mut tx: std.bytes.Bytes, code: u8, body: [u8]) {
+    tx.push_u32_le((body.len() + 1).to_u32())
+    tx.push_byte(code)
+    tx.push_bytes(body)
+}
+
+fn LaneIo.body(l: LaneIo) -> [u8] { l.rx.view_of()[l.from..l.to] }
+fn LaneIo.body_len(l: LaneIo) -> u64 { l.to - l.from }
+
+fn LaneIo.flush(mut l: LaneIo, fd: std.os.Fd) needs { std.sys.Net } fails { cytra.Error } {
+    if l.tx.len() == 0 { return }
+    std.sys.Net.send(fd, l.tx.view_of()) catch { std.sys.IoError { kind, .. } => fail cytra.error("lane closed: $kind") }
+    l.tx.clear()
+}
+
+/// Waits for the next message and returns its code.
+fn LaneIo.receive(mut l: LaneIo, fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { cytra.Error } {
+    if l.to == l.rx.len() {
+        l.rx.clear()
+        l.from = 0
+        l.to = 0
+    }
+    let start = l.to
+    while true {
+        let have = l.rx.len() - start
+        if have >= 5 {
+            let r = cytra.wire.Reader { at: start }
+            let n = r.u32(l.rx.view_of()) catch { _ => fail cytra.error("lane framing") }
+            if have >= 4 + n {
+                l.from = start + 5
+                l.to = start + 4 + n
+                return l.rx.view_of()[start + 4]
+            }
+        }
+        let got = std.sys.Net.recv_upto(fd, mut l.rx, 262_144) catch { std.sys.IoError { kind, .. } => fail cytra.error("lane closed: $kind") }
+        if got == 0 { fail cytra.error("lane closed") }
+    }
+    0
+}
+
+fn Link.write(l: Link, code: u8, body: [u8]) needs { std.sys.Net } fails { cytra.Error } {
+    Mutex.with(l.io, { mut io =>
+        push_frame(mut io.tx, code, body)
+        io.flush(l.fd)?
+    })
+}
+fn Link.read(l: Link) -> (u8, std.bytes.Bytes) needs { std.sys.Net } fails { cytra.Error } {
+    Mutex.with(l.io, { mut io =>
+        let code = io.receive(l.fd)?
+        (code, cytra.owned(io.body()))
+    })
+}
