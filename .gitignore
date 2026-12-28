@@ -1,3 +1,4 @@
 /bin/
+/vendor/bsqlite/
 .cytra/
 .local-s3/

@@ -7,10 +7,16 @@
 /// space at most, no system calls, and as its only way out the host calls in `cytra.op`, which the
 /// node answers. `sandbox/runtime.c` recovers from an instance's faults and interrupts one that runs
 /// for too long; either ends that instance only.
+///
+/// Should an instance get out all the same, `sandbox/jail.c` has left the process next to no system
+/// calls to use.
 namespace cytra_node
 
 shareable extern service Runtime {
+    fn split(socket: std.ffi.CStr) -> i32 = "cytra_sandbox_split"
     fn load(path: std.ffi.CStr, codes: [u8], limit_ms: i64) -> i32 = "cytra_sandbox_load"
+    fn jail() -> i32 = "cytra_sandbox_jail"
+    fn connection() -> i32 = "cytra_sandbox_connection"
     fn lane_open(fd: i32) -> i32 = "cytra_sandbox_lane_open"
     fn lane_close() = "cytra_sandbox_lane_close"
     fn open(mut why: i32) -> u64 = "cytra_sandbox_open"
@@ -129,22 +135,20 @@ fn call_codes() -> Vec<u8> {
     out
 }
 
-/// Serves the node until it goes away. The first connection carries control bytes: for each one the
-/// sandbox connects once more, and that connection is a lane with a thread of its own.
-fn serve_sandbox(socket: str, module: str, limit_ms: i64) needs { Runtime, std.sys.Unix, std.sys.Net, std.sys.Threads, std.mem.Arena } fails { std.sys.IoError } {
-    let path = std.ffi.CStr.from_str(module) catch { _ => return }
-    if Runtime.load(path, call_codes(), limit_ms) == 0 { return }
+/// Serves the node until it goes away. The first connection to it carries control bytes: for each one
+/// the sandbox connects once more, and that connection is a lane with a thread of its own. This
+/// process may not connect, so `sandbox/jail.c` puts a second one in front of it that does.
+fn serve_sandbox(socket: str, module: str, limit_ms: i64) needs { Runtime, std.sys.Net, std.sys.Threads, std.mem.Arena } {
+    let (home, path) = try { (std.ffi.CStr.from_str(socket)?, std.ffi.CStr.from_str(module)?) } catch { _ => return }
+    if Runtime.split(home) == 0 || Runtime.load(path, call_codes(), limit_ms) == 0 || Runtime.jail() == 0 { return }
     let actors = Shared.new(Actors { live: Mutex.new(Map.new()) })
     defer release_actors(move actors)
-    let control = std.sys.Unix.connect(socket)?
-    defer std.sys.Net.close_quiet(move control)
     let threads = Vec.new_linear<std.sys.Thread<()>>()
     defer threads.drain_with({ move t => std.sys.Thread.join(move t) })
-    let asked = std.bytes.Bytes.new()
     while true {
-        asked.clear()
-        if std.sys.Net.recv_upto(control, mut asked, 1)? == 0 { return }
-        let fd = std.sys.Unix.connect(socket)?
+        let raw = Runtime.connection()
+        if raw < 0 { return }
+        let fd = std.os.from_raw(raw)
         let lane = SandboxLane { actors: actors.share(), link: Link.new(move fd) }
         match move std.sys.Thread.spawn(move lane, std.sys.Thread.Options { stack_bytes: .Some(4_194_304) }, { move x => sandbox_lane(move x) }) {
             .Ok(t) => threads.push_linear(move t)

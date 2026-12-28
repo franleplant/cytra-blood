@@ -4,12 +4,12 @@ Package {
     entry: "cytra_node.main"
     ffi: Ffi {
         symbols: ["cytra_sandbox_*"]
-        common: Link { c_sources: ["sandbox/runtime.c"], include_dirs: ["sandbox"] }
+        common: Link { c_sources: ["sandbox/runtime.c", "sandbox/jail.c"], include_dirs: ["sandbox"] }
     }
     deps: [
         Dep { name: "web", caps: [.Clock, .Fs, .Net] }
         Dep { name: "cytra", caps: [] }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "lz4", source: .Blood, caps: [] }
     ]

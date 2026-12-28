@@ -1,0 +1,260 @@
+--- a/deadline.blood
++++ b/deadline.blood
+@@ -0,0 +1,19 @@
++/// Added by cytra-blood: a time limit for statements.
++namespace bsqlite
++
++/// Statements fail with `Error.Interrupted` from `at_ns` on, a time of `std.perf.now_ns`; 0 is
++/// never. As with any other error, a write that is cut short leaves the database as it was before
++/// the statement. Clear the deadline before COMMIT and ROLLBACK.
++pub fn Database.set_deadline(mut db: Database, at_ns: u64) { db.session.pager.deadline_ns = at_ns }
++
++@inline
++priv fn check_deadline(at_ns: u64) fails { Error } {
++    if at_ns != 0 && std.perf.now_ns() >= at_ns { fail Error.Interrupted }
++}
++
++/// One row's worth of work. Reads the clock every 16th time.
++@inline
++fn Pager.tick(mut p: Pager) fails { Error } {
++    p.ticks = p.ticks.wrapping_add(1)
++    if p.ticks & 15 == 0 { check_deadline(p.deadline_ns)? }
++}
+--- a/error.blood
++++ b/error.blood
+@@ -20,6 +20,8 @@
+     Constraint,
+     Mismatch,
+     Transaction,
++    /// The statement ran past `Database.set_deadline`.
++    Interrupted,
+ }
+ 
+ /// Sub-classification of [[Error.Constraint]] derived from the engine's last extended
+@@ -97,6 +99,7 @@
+         .Constraint => "constraint failed"
+         .Mismatch => "datatype mismatch"
+         .Transaction => "invalid transaction state"
++        .Interrupted => "interrupted"
+         .BrokenPipe => "broken pipe"
+     }
+ }
+--- a/ffi/registry.blood
++++ b/ffi/registry.blood
+@@ -94,6 +94,7 @@
+         .InvalidHeader => ABI_NOTADB,
+         .Unsupported => ABI_UNSUPPORTED,
+         .Transaction => ABI_TX,
++        .Interrupted => ABI_LIMIT,
+         .Ambiguous => ABI_AMBIGUOUS,
+         .IntegerOverflow => ABI_OVERFLOW,
+         .Truncated => ABI_TRUNCATED,
+--- a/functions/scalar.blood
++++ b/functions/scalar.blood
+@@ -234,6 +234,8 @@
+ priv fn eval_call(q: Query, row: RowView, x: Call, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+     let start: u64 = x.first.to_u64()
+     let args: [ExprId] = q.args.view_of()[start..(start + x.count.to_u64())]
++    // A row can evaluate thousands of calls, each over a large value.
++    if tmp.len() > 4096 { check_deadline(row.sql.deadline_ns)? }
+     if x.func is .Core(f) { return eval_core(q, row, f, args, mut tmp)? }
+     if x.func is .Math(f) { return eval_math(q, row, f, args, mut tmp)? }
+     if x.func is .Date(f) { return eval_date(q, row, f, args, mut tmp)? }
+--- a/package.blood
++++ b/package.blood
+@@ -4,6 +4,4 @@
+     name: "bsqlite"
+     src: "."
+     caps: [.Clock, .Fs, .Stdio]
+-    test_caps: [.Env, .Process, .Scheduler]
+-    test_deps: [Dep { name: "verify" }]
+ }
+--- a/query/exec.blood
++++ b/query/exec.blood
+@@ -268,6 +268,7 @@
+ 
+ /// One row, a table cursor and a join all enter the same pipeline here.
+ priv fn emit(mut p: Pager, q: Query, row: RowView, tail: RowTail, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
++    p.tick()?
+     acc.tmp.clear()
+     if q.filter is .Some(fe) {
+         let matched: bool = predicate(q, row, fe, mut acc.tmp)? is .True
+--- a/query/index/seek.blood
++++ b/query/index/seek.blood
+@@ -604,6 +604,7 @@
+ }
+ 
+ fn IndexCursor.next(mut c: IndexCursor, mut p: Pager, lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
++    p.tick()?
+     if c.exhausted {
+         let d = c.exhaust_depth
+         if d > 0 && c.frames.len() == d && c.frames[d - 1].pgno == c.exhaust_pgno && c.frames[d - 1].at == c.exhaust_at && !c.frames[d - 1].child_next {
+@@ -658,6 +659,7 @@
+ /// callers must pass a fresh cursor opened with `seek = .None` (ignores
+ /// `c.exhausted` and `c.seek_mode`).
+ priv fn IndexCursor.prev(mut c: IndexCursor, mut p: Pager, plan: IndexPlan, lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
++    p.tick()?
+     loop {
+         if c.next_page is .Some(pgno) {
+             if c.frames.len() == 0 { c.has_seek = true }
+--- a/query/join/probe.blood
++++ b/query/join/probe.blood
+@@ -1077,6 +1077,7 @@
+ 
+ @inline
+ priv fn join_try_row(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, rel: Relation, at: u64, bytes: u64, res: Residual, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
++    p.tick()?
+     join_step(mut tuple)?
+     let sp: StepPlan = steps[k]
+     let vals: [OwnedVal] = rel.rows[at].vals.view_of()
+--- a/query/local_scan.blood
++++ b/query/local_scan.blood
+@@ -31,6 +31,7 @@
+ /// rather than copied. Page 1's live header overlay covers only the 100-byte
+ /// file header, which no b-tree parser reads.
+ priv fn next_leaf(mut c: TableCursor, mut p: Pager) -> Option<ScanLeaf> needs { std.sys.Fs } fails { Error } {
++    check_deadline(p.deadline_ns)?
+     if c.range.lo > c.range.hi { return .None }
+     let u = usable(p)
+     while (try c.pending.pop()).ok() is .Some(node) {
+--- a/query/window/eval.blood
++++ b/query/window/eval.blood
+@@ -791,6 +791,7 @@
+                 if !fast_ok {
+                     if mono_prefix && lo == 0 && hi >= pf_hi {
+                         if sticky_real { pf_st.real = true }
++                        check_deadline(q.sql.deadline_ns)?
+                         while pf_hi < hi {
+                             win_step_agg(q, t, win, perm[ps + pf_hi].to_u64(), aspec, mut pf_st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                             pf_hi += 1
+@@ -825,6 +826,7 @@
+                             aux.bests.clear()
+                         }
+                         for j in lo..hi {
++                            if (j - lo) % 64 == 0 { check_deadline(q.sql.deadline_ns)? }
+                             if !frame_excluded(frame.exclude, pos, peer_lo, peer_hi, j) {
+                                 win_step_agg(q, t, win, perm[ps + j].to_u64(), aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                             }
+--- a/query.blood
++++ b/query.blood
+@@ -577,6 +577,7 @@
+ }
+ 
+ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
++    check_deadline(p.deadline_ns)?
+     if mode.depth > 16 || env.statements >= 128 { fail Error.ResourceLimit }
+     env.schema_trust = schema_trust(p)
+     let gated = view_trust_gated(env.trust_check, env.view_stack.len())
+--- a/schema/introspect.blood
++++ b/schema/introspect.blood
+@@ -83,6 +83,7 @@
+         Error.Constraint => .None,
+         Error.Mismatch => .None,
+         Error.Transaction => .None,
++        Error.Interrupted => .None,
+     }
+ }
+ 
+@@ -140,6 +141,7 @@
+         Error.Constraint => return [],
+         Error.Mismatch => return [],
+         Error.Transaction => return [],
++        Error.Interrupted => return [],
+     }
+     if q.arms.len() != 0 || q.sources.len() != 1 { return [] }
+     let src = q.sources[0]
+--- a/sql/eval.blood
++++ b/sql/eval.blood
+@@ -140,6 +140,7 @@
+         return bitwise(x.op, a, b, buf)
+     }
+     if x.op == OP_CONCAT {
++        if tmp.len() > 4096 { check_deadline(row.sql.deadline_ns)? }
+         if a is .Null || b is .Null { return Val.Null }
+         let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+         push_val(a, buf, mut bytes)
+--- a/storage/pager.blood
++++ b/storage/pager.blood
+@@ -283,6 +283,9 @@
+     pub real_clock: bool = false,
+     /// When false, bypasses Fast* execution and prepare shortcuts in favor of canonical paths.
+     pub fast_paths: bool = true,
++    /// See `Database.set_deadline`.
++    priv deadline_ns: u64 = 0,
++    priv ticks: u32 = 0,
+     /// Per-call wall-clock reading injected by an entry point when `real_clock` is active.
+     priv real_now_ns: Option<i64> = .None,
+     /// True when the active explicit transaction started as IMMEDIATE or EXCLUSIVE.
+--- a/tree/btree.blood
++++ b/tree/btree.blood
+@@ -431,6 +431,7 @@
+ }
+ 
+ pub fn TableCursor.next(mut c: TableCursor, mut p: Pager, mut buf: std.bytes.Bytes) -> Option<PageLayout> needs { std.sys.Fs } fails { Error } {
++    check_deadline(p.deadline_ns)?
+     while (try c.pending.pop()).ok() is .Some(node) {
+         c.visit(node)?
+         page_into(mut p, node.pgno, mut buf)?
+--- a/tree/cursor.blood
++++ b/tree/cursor.blood
+@@ -242,6 +242,7 @@
+ }
+ 
+ priv fn advance(mut p: Pager, spec: TreeSpec, mut c: Cursor, mut tmp: Decode) -> Option<Place> needs { std.sys.Fs } fails { Error } {
++    p.tick()?
+     tr_fresh(p, spec, c)?
+     let _ = tmp
+     if c.direction is .Desc { tr_prev(mut p, spec, mut c)? } else { tr_next(mut p, spec, mut c)? }
+--- a/value.blood
++++ b/value.blood
+@@ -92,6 +92,8 @@
+     pub now_set: bool = false,
+     pub zone_offset_s: i64 = 0,
+     pub schema: bool = false,
++    /// When evaluation gives up, on the clock of `std.perf.now_ns`. 0 is never.
++    pub deadline_ns: u64 = 0,
+ }
+ 
+ /// Deterministic fallback wall-clock UTC time in nanoseconds (2026-12-15T16:00:00Z)
+@@ -168,10 +170,12 @@
+ }
+ 
+ priv fn live_sql(p: Pager) -> SqlState {
+-    match p.live_sql {
++    let st = match p.live_sql {
+         .Some(st) => st,
+         .None => p.sql,
+     }
++    st.deadline_ns = p.deadline_ns
++    st
+ }
+ 
+ /// Monotonic clock reading in nanoseconds.
+--- a/write/mutation/exec.blood
++++ b/write/mutation/exec.blood
+@@ -49,6 +49,7 @@
+         }
+     }
+     loop {
++        p.tick()?
+         let old = if point is .Some(id) {
+             let .Some(data) = tr_rowid_path(mut p, primary, id, mut tmp.path)? else { return }
+             load_payload(mut p, .Current, data, mut e.decode.bytes)?
+@@ -298,6 +299,7 @@
+     let rows_seen: u64 = 0
+     loop {
+         if !insert_fields(mut p, plan, src, input, mut next, mut at, mut e, mut work.targets, mut row, mut vals)? { break }
++        p.tick()?
+         rows_seen += 1
+         let last_tuple = if src is .Prepared { at == plan.tuples.fields.len() } else { next.kind == TK_END }
+         if simple && edge is .None && (!last_tuple || work.affected != 0) {
+--- a/write/trigger/events.blood
++++ b/write/trigger/events.blood
+@@ -365,6 +365,7 @@
+         let frame = try { stack.frames.pop()? } catch { _ => fail Error.Corrupt }
+         let dest = event_target(cat, frame.event.target)?
+         let nested = stack.frames.len() != 0
++        p.tick()?
+         stack.budget.work += 1
+         if stack.budget.work > 100_000_000 { fail Error.ResourceLimit }
+         if dest is .Virtual(vid) {

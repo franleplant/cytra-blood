@@ -94,15 +94,46 @@ pub fn resolve(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.
     addrs
 }
 
+/// Whether an address belongs to a machine, a private network or a cloud's metadata service, or to
+/// anything else that is not on the public internet.
+pub fn is_private(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => is_private_v4(a.addr)
+        .V6(a) => {
+            // IPv4 addresses in IPv6 clothes: mapped, and behind NAT64.
+            if (a.hi == 0 && a.lo >> 32 == 0xffff) || (a.hi == 0x0064_ff9b_0000_0000 && a.lo >> 32 == 0) {
+                return is_private_v4((a.lo & 0xffff_ffff).to_u32())
+            }
+            // Only 2000::/3 is given out. In it: Teredo and other special uses, documentation, 6to4.
+            a.hi >> 61 != 1 || a.hi >> 41 == 0x2001_0000 >> 9 || a.hi >> 32 == 0x2001_0db8 || a.hi >> 48 == 0x2002 || a.hi >> 44 == 0x3fff0
+        }
+    }
+}
+
+fn is_private_v4(a: u32) -> bool {
+    let nets: [(u32, u32); 15] = [
+        (0x0000_0000, 8), (0x0a00_0000, 8), (0x6440_0000, 10), (0x7f00_0000, 8), (0xa9fe_0000, 16), (0xac10_0000, 12),
+        (0xc000_0000, 24), (0xc000_0200, 24), (0xc058_6300, 24), (0xc0a8_0000, 16), (0xc612_0000, 15), (0xc633_6400, 24),
+        (0xcb00_7100, 24), (0xe000_0000, 4), (0xf000_0000, 4)
+    ]
+    for (net, bits) in nets { if a >> (32 - bits) == net >> (32 - bits) { return true } }
+    false
+}
+
 fn refusal(e: S3Error) -> web.Error { if e is .Io(why) { web.Error.Io(why.clone()) } else { web.Error.Io("$e") } }
 
 /// Connects to `host` or `host:port`, trying its addresses in turn, and makes sure that it is that
-/// host when `secure`. Reads fail past `deadline_ns`.
-pub fn dial(host: str, secure: bool, roots: Shared<tls.TrustStore>, deadline_ns: u64) -> web.Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { web.Error } {
+/// host when `secure`. Reads fail past `deadline_ns`. With `public_only`, private addresses are left
+/// out here, after the name was looked up, so no name can lead to one.
+pub fn dial(host: str, secure: bool, public_only: bool, roots: Shared<tls.TrustStore>, deadline_ns: u64) -> web.Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { web.Error } {
     let port: u16 = if secure { 443 } else { 80 }
     let addrs = resolve(host, port) catch { e => fail refusal(e) }
     let why = web.Error.Timeout
     for a in addrs {
+        if public_only && is_private(a.ip()) {
+            why = web.Error.Io("$host is a private address")
+            continue
+        }
         let now = std.sys.Clock.now()
         if now >= deadline_ns { fail web.Error.Timeout }
         let ms = std.num.max((deadline_ns - now) / 1_000_000, 1)
@@ -223,7 +254,7 @@ fn S3.send_once(s: S3, q: web.Request) -> web.Response needs { std.sys.Net, std.
     if move pooled is .Some(c) {
         if s.exchange(move c, q) is .Ok(r) { return r }
     }
-    let c = dial(s.host, s.secure, s.roots, std.sys.Clock.now() + 5_000_000_000) catch { e => fail S3Error.Io("${s.host}: $e") }
+    let c = dial(s.host, s.secure, false, s.roots, std.sys.Clock.now() + 5_000_000_000) catch { e => fail S3Error.Io("${s.host}: $e") }
     s.exchange(move c, q)?
 }
 

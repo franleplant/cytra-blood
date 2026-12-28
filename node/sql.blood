@@ -105,9 +105,16 @@ pub fn user_sql(mut b: Body, text: str, params: Vec<cytra.Value>) -> cytra.Rows 
 
 const MAX_ROWS: u64 = 100_000
 
+/// When the SQL of an event that starts now has to stop. That is a little before the sandbox ends
+/// the event, so that the application gets an error that says why.
+pub fn Node.sql_deadline(n: Node) -> u64 { std.perf.now_ns() + n.options.event_timeout_ms.to_u64() * 900_000 }
+
 fn run_checked(mut b: Body, text: str, params: Vec<cytra.Value>) -> cytra.Rows needs { std.sys.Fs } fails { Fail } {
     if b.db.len() == 0 { fail unavailable("cell is not resident") }
     let before = b.db[0].total_changes()
+    // Only this function runs the application's SQL, and nothing else may be cut short.
+    b.db[0].set_deadline(b.sql_until_ns)
+    defer b.db[0].set_deadline(0)
     let st = b.db[0].prepare(text) catch { e => fail sql(e) }
     let got = try step_all(mut st, mut b.db[0], params)
     match move bsqlite.Statement.finish(move st, mut b.db[0]) {

@@ -159,6 +159,7 @@ fn node_options() -> Options needs { Runtime, std.sys.Env } {
         cytra: self_path(),
         id: flag("--node-id", "a"), data_dir: flag("--data-dir", ".cytra/node"), advertise: flag("--advertise", internal),
         event_timeout_ms: var_ms("CYTRA_EVENT_TIMEOUT_MS", 30_000),
+        fetch_private: var("CYTRA_FETCH_PRIVATE", "") == "1",
         ttl_ms: var_ms("CYTRA_TTL_MS", 10_000), idle_ms: var_ms("CYTRA_IDLE_EVICT_S", 60) * 1000,
     }
 }
@@ -215,7 +216,7 @@ fn command() needs { Runtime, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.
     let args = std.os.args()
     let what = if args.len() > 0 { args[0].clone() } else { "" }
     if what == "sandbox" && args.len() == 4 {
-        return try { provide { std.mem.Arena } { serve_sandbox(args[1], args[2], std.num.parse_i64(args[3]) ?? 30_000)? } } catch { e => fail failed("sandbox: $e") }
+        return provide { std.mem.Arena } { serve_sandbox(args[1], args[2], std.num.parse_i64(args[3]) ?? 30_000) }
     }
     if what != "node" && what != "deploy" && what != "cells" { fail failed("usage: cytra node | deploy DIR | cells") }
     let s3 = open_bucket() catch { e => fail from_s3(e) }

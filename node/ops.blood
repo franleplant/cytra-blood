@@ -9,7 +9,10 @@ fn Ctx.cell(ctx: Ctx) -> u64 fails { Fail } {
 fn Node.host_call(n: Node, mut ctx: Ctx, code: u8, args: [u8], event: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
     match code {
         cytra.op.GET | cytra.op.PUT | cytra.op.DELETE | cytra.op.LIST | cytra.op.SQL | cytra.op.SET_ALARM | cytra.op.GET_ALARM | cytra.op.DELETE_ALARM => {
-            Mutex.with(n.slots[ctx.cell()?].body, { mut b => storage_call(mut b, code, args)? })
+            Mutex.with(n.slots[ctx.cell()?].body, { mut b =>
+                b.sql_until_ns = ctx.sql_until_ns
+                storage_call(mut b, code, args)?
+            })
         }
         cytra.op.WS_ACCEPT | cytra.op.WS_SEND | cytra.op.WS_CLOSE | cytra.op.WS_ATTACH | cytra.op.WS_GET | cytra.op.WS_LIST => {
             let i = ctx.cell()?
@@ -209,7 +212,7 @@ fn outbound(n: Node, args: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys
     let .Some((secure, host, path)) = split_url(q.url) else { fail failed("fetch: ${q.url} is not an http:// or https:// URL") }
     let limit = if timeout == 0 { 25_000 } else { timeout }
     let late = Fail { status: 504, message: "fetch: no complete response within $limit ms", kind: .FetchTimeout }
-    let c = dial(host, secure, n.s3.roots, std.sys.Clock.now() + limit * 1_000_000) catch {
+    let c = dial(host, secure, !n.options.fetch_private, n.s3.roots, std.sys.Clock.now() + limit * 1_000_000) catch {
         e => if e is .Timeout { fail late } else { fail failed("fetch: $e") }
     }
     let out = web.Request { method: q.method.clone(), url: path, body: q.body.clone() }

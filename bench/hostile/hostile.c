@@ -12,7 +12,7 @@ u64 IMPORT(cytra_call)(u32 code, const void *args, u32 len);
 void IMPORT(cytra_take)(void *out, u32 len);
 void IMPORT(cytra_answer)(u32 ok, const void *body, u32 len);
 
-enum { EV_WORKER = 1, DONE_OK = 30, PUT = 41, SQL = 44, ACTOR_FETCH = 48, LOG = 60 };
+enum { EV_WORKER = 1, DONE_OK = 30, PUT = 41, SQL = 44, ACTOR_FETCH = 48, HTTP = 58, LOG = 60 };
 
 static u8 in[1 << 20], out[1 << 20];
 static u32 at, end;
@@ -88,6 +88,19 @@ static void attack(const u8 *what, u32 n, const u8 *body, u32 body_len) {
         u32 o = put_str(out, body, body_len);
         o += put(out + o, 0);
         return number(!(cytra_call(SQL, out, o) >> 63));
+    }
+    /* Asks for the URL in the body, and answers with what came back or with the error. */
+    if (same(what, n, "fetch")) {
+        u32 o = put(out, 0);
+        o += put(out + o, 0);
+        o += put_str(out + o, "GET", 3);
+        o += put_str(out + o, body, body_len);
+        o += put(out + o, 0);
+        o += put(out + o, 0);
+        u32 got = (u32)cytra_call(HTTP, out, o);
+        if (got > sizeof in) got = sizeof in;
+        cytra_take(in, got);
+        return text(in, got);
     }
     text("?", 1);
 }

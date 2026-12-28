@@ -19,7 +19,7 @@ the load generator.
 | `chat`: WebSockets on three nodes, hibernation, lost nodes | 21 | 21 | 21 |
 | `queues`: batches, delays, retries, dead letters, concurrency, crashes | 23 | 23 | 23 |
 | `workflows`: steps, sleeps, retries, events, pausing, crashes | 49 | 49 | 49 |
-| `sandbox`: attacks by a hostile application | 73 | 73 | not run |
+| `sandbox`: attacks by a hostile application, in WebAssembly, SQL and native code | 98 | 98 | not run |
 | `tls`: https to the bucket and from actors, refused certificates | 17 | 17 | not run |
 
 What this does and does not show:
@@ -130,6 +130,10 @@ mean nothing.
 
 Start to first answer goes from 13 to 17 ms, and memory with about 1,100 actors resident from 334 to
 428 MB. `cytra deploy` takes 6 seconds for `counter`, nearly all of it in clang.
+
+The system call filter, the time limit for SQL and the check of fetched addresses came later. In four
+runs in turn against the version before them, no workload got measurably slower. In the SQL engine by
+itself, scans, joins and updates over 100,000 rows take up to 5% longer.
 
 ### Size and start
 

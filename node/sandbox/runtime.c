@@ -85,6 +85,7 @@ struct cytra_lane {
 static const struct cytra_module *module;
 static uint8_t oneway[256], allowed[256], done_ok, done_err, reply_ok;
 static int64_t time_limit;
+static int pagemap = -1;
 static struct sigaction old_segv, old_bus;
 static pthread_mutex_t lanes_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cytra_lane *lanes;
@@ -307,6 +308,10 @@ int32_t cytra_sandbox_load(const char *path, const uint8_t *codes, size_t len, i
     sa.sa_flags = SA_ONSTACK | SA_NODEFER | SA_RESTART;
     sa.sa_handler = on_interrupt;
     if (sigaction(SIGUSR2, &sa, NULL)) return 0;
+#ifdef __linux__
+    /* Now, because the process gives up opening files (jail.c). */
+    pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+#endif
     pthread_t t;
     return !pthread_create(&t, NULL, watch, NULL) && !pthread_detach(t);
 }
@@ -405,7 +410,7 @@ uint64_t cytra_sandbox_open(int32_t *why) {
  * deterministic: every new instance is the same but for the addresses in `module`. */
 
 static pthread_mutex_t image_lock = PTHREAD_MUTEX_INITIALIZER;
-static int image = -1, pagemap = -1;
+static int image = -1;
 static const uint8_t *image_bytes;
 static uint64_t image_size;
 
@@ -437,7 +442,6 @@ static void make_renewable(struct cytra_instance *i) {
             image = fd;
             image_bytes = p;
             image_size = i->size;
-            pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
         }
     }
     pthread_mutex_unlock(&image_lock);

@@ -135,12 +135,15 @@ pub struct Ctx {
     suspended: bool = false
     /// The run of a workflow instance.
     run_id: u64 = 0
+    /// When its SQL has to stop.
+    sql_until_ns: u64 = 0
     step: StepPlan = StepPlan {}
 }
 pub struct StepPlan { name: str = "", limit: u64 = 0, delay_ms: u64 = 0, backoff: u8 = 0 }
 
 /// Runs one event in the sandbox process and answers its host calls.
 pub fn Node.run_app(n: Node, mut ctx: Ctx, code: u8, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    ctx.sql_until_ns = n.sql_deadline()
     // An idle lane may belong to a process that has just died. Nothing ran then, so try again.
     for _attempt in 0..3 {
         let lane = n.take_lane()?

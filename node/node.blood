@@ -14,6 +14,8 @@ pub struct Options {
     idle_ms: i64 = 60_000
     max_cells: u64 = 4096
     event_timeout_ms: i64 = 30_000
+    /// Whether actors may fetch from private addresses.
+    fetch_private: bool = false
     /// A cell writes a snapshot of itself after this many segments.
     snapshot_every: u64 = 256
 }
@@ -54,6 +56,8 @@ pub struct Body {
     /// The last transaction captured from the WAL.
     txid: u64 = 0
     in_txn: bool = false
+    /// When the application's SQL has to stop, on the clock of `std.perf.now_ns`.
+    sql_until_ns: u64 = 0
     alarm: Alarm = Alarm {}
     /// The alarm as of the last commit.
     saved: Alarm = Alarm {}
