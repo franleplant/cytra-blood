@@ -1,0 +1,75 @@
+/// The encoding shared by the node, the application process and peer nodes: little-endian
+/// integers and length-prefixed byte strings. Nothing here does I/O.
+namespace cytra.wire
+
+@derive(std.Show, std.Eq) pub struct Malformed {}
+
+pub fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+pub fn put_bytes(mut b: std.bytes.Bytes, s: [u8]) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_bytes(s)
+}
+pub fn put_i64(mut b: std.bytes.Bytes, v: i64) { b.push_u64_le(v.to_u64()) }
+pub fn put_bool(mut b: std.bytes.Bytes, v: bool) { b.push_byte(if v { 1 } else { 0 }) }
+pub fn put_opt_bytes(mut b: std.bytes.Bytes, v: Option<std.bytes.Bytes>) {
+    match v {
+        .Some(x) => { b.push_byte(1); put_bytes(mut b, x.view_of()) }
+        .None => b.push_byte(0)
+    }
+}
+pub fn put_strs(mut b: std.bytes.Bytes, v: Vec<str>) {
+    b.push_u32_le(v.len().to_u32())
+    for s in v { put_str(mut b, s) }
+}
+
+/// A position in an encoded message.
+pub struct Reader { at: u64 = 0 }
+
+fn need(r: Reader, b: [u8], n: u64) fails { Malformed } {
+    if b.len() - r.at < n { fail Malformed {} }
+}
+pub fn Reader.byte(mut r: Reader, b: [u8]) -> u8 fails { Malformed } {
+    need(r, b, 1)?
+    r.at += 1
+    b[r.at - 1]
+}
+pub fn Reader.u32(mut r: Reader, b: [u8]) -> u64 fails { Malformed } {
+    need(r, b, 4)?
+    let i = r.at
+    r.at += 4
+    b[i].to_u64() | (b[i + 1].to_u64() << 8) | (b[i + 2].to_u64() << 16) | (b[i + 3].to_u64() << 24)
+}
+pub fn Reader.u64(mut r: Reader, b: [u8]) -> u64 fails { Malformed } {
+    let lo = r.u32(b)?
+    lo | (r.u32(b)? << 32)
+}
+pub fn Reader.i64(mut r: Reader, b: [u8]) -> i64 fails { Malformed } { r.u64(b)?.to_i64() }
+pub fn Reader.bool(mut r: Reader, b: [u8]) -> bool fails { Malformed } { r.byte(b)? != 0 }
+pub fn Reader.span(mut r: Reader, b: [u8]) -> [u8] from { b } fails { Malformed } {
+    let n = r.u32(b)?
+    need(r, b, n)?
+    r.at += n
+    b[r.at - n..r.at]
+}
+pub fn Reader.str(mut r: Reader, b: [u8]) -> str fails { Malformed } {
+    let s = r.span(b)?
+    std.text.from_utf8_slice(s) catch { std.Malformed { .. } => fail Malformed {} }
+}
+pub fn Reader.bytes(mut r: Reader, b: [u8]) -> std.bytes.Bytes fails { Malformed } {
+    let s = r.span(b)?
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_bytes(s)
+    out
+}
+pub fn Reader.opt_bytes(mut r: Reader, b: [u8]) -> Option<std.bytes.Bytes> fails { Malformed } {
+    if r.bool(b)? { .Some(r.bytes(b)?) } else { .None }
+}
+pub fn Reader.strs(mut r: Reader, b: [u8]) -> Vec<str> fails { Malformed } {
+    let n = r.u32(b)?
+    let out: Vec<str> = []
+    for _i in 0..n { out.push(r.str(b)?) }
+    out
+}

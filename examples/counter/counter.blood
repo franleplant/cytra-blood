@@ -1,0 +1,215 @@
+/// A Durable-Object-style counter, plus an alarm and actor-to-actor calls. The routes are those of
+/// the counter example of the Rust version of Cytra.
+///
+///   GET  /counter/<name>             current value
+///   POST /counter/<name>/inc         increments, returns the new value
+///   POST /counter/<name>/alarm?in=ms schedules an alarm that adds 100
+///   POST /counter/<name>/fail        writes, then fails: nothing is kept
+///   POST /counter/<name>/flaky-alarm an alarm that calls out, then fails once
+///   POST /counter/<name>/sql         runs the body as SQL
+///   GET  /counter/<name>/fetch?url=  outbound fetch from the actor
+///   GET  /total/<a>,<b>,...          sums counters by calling each actor
+///   GET  /kv/<key> | PUT /kv/<key>   KV namespace binding
+///   GET|PUT|DELETE /files/<key>      R2 bucket binding
+///   GET  /selfcall/<name>            writes, then calls itself: the inner call sees the write
+///   GET  /recurse/<name>/<depth>     nested re-entrant calls; too deep is refused
+///   GET  /pingpong/<x>/<y>           x writes and calls y, which calls back into x
+///   cron triggers add 1 to counter "cron"
+namespace counter
+
+pub struct Counter {
+    name: str
+    /// In-memory state survives between events while the actor is resident.
+    hits_since_wake: u64 = 0
+}
+
+@derive(std.Json) struct State { value: i64, hits_since_wake: u64, history: Option<i64> }
+
+fn Counter.create(id: cytra.ActorId) -> Counter needs { cytra.Host } fails { cytra.Error } {
+    let _ = cytra.storage.sql("CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, delta INTEGER, at INTEGER)", [])?
+    Counter { name: id.name.clone() }
+}
+
+fn value() -> i64 needs { cytra.Host } fails { cytra.Error } { cytra.storage.get_json<i64>("value")? ?? 0 }
+
+fn add(n: i64) -> i64 needs { cytra.Host } fails { cytra.Error } {
+    let v = value()? + n
+    cytra.storage.put_json("value", v)?
+    let _ = cytra.storage.sql("INSERT INTO history(delta, at) VALUES (?, ?)", [.Int(n), .Int(cytra.now_ms())])?
+    v
+}
+
+fn Counter.handle(mut c: Counter, kind: cytra.Kind) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+    match kind {
+        .Fetch(req) => cytra.reply(c.fetch(req)?)
+        .Call { method, payload } => c.call(method, payload.view_of())?
+        .Alarm => { alarm()?; cytra.done() }
+        _ => cytra.done()
+    }
+}
+
+fn Counter.fetch(mut c: Counter, req: cytra.Request) -> cytra.Response needs { cytra.Host } fails { cytra.Error } {
+    c.hits_since_wake += 1
+    match "${req.method} ${req.path()}" {
+        "GET /" => {
+            let history = cytra.storage.sql("SELECT count(*) FROM history", [])?.scalar_i64()
+            cytra.Response.json(std.json.encode(State { value: value()?, hits_since_wake: c.hits_since_wake, history }))
+        }
+        "POST /inc" => cytra.Response.text("${add(1)?}")
+        "POST /fail" => {
+            // Writes inside a failed event roll back.
+            let _ = add(1_000_000)?
+            fail cytra.error("deliberate failure")
+        }
+        "POST /flaky-alarm" => {
+            cytra.storage.put_json("flaky", true)?
+            cytra.storage.set_alarm(cytra.now_ms() + 50)?
+            cytra.Response.text("scheduled")
+        }
+        "POST /sql" => match try cytra.storage.sql(req.text()?, []) {
+            .Ok(_) => cytra.Response.text("ok")
+            .Err(e) => cytra.Response.new(400, e.message)
+        }
+        "GET /fetch" => {
+            let r = cytra.fetch(cytra.Request.get(req.query("url") ?? ""))?
+            cytra.Response.text("${r.status}")
+        }
+        "POST /alarm" => {
+            let delay = std.num.parse_i64(req.query("in") ?? "1000") ?? 1000
+            cytra.storage.set_alarm(cytra.now_ms() + delay)?
+            cytra.Response.text("scheduled")
+        }
+        _ => cytra.Response.not_found()
+    }
+}
+
+fn Counter.call(mut c: Counter, method: str, payload: [u8]) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+    match method {
+        "get" => cytra.encode(value()?)
+        "add" => cytra.encode(add(cytra.decode<i64>(payload)?)?)
+        // Calls itself. The write commits and is durable before the call leaves; the re-entrant
+        // call runs as its own event.
+        "selfcall" => {
+            let _ = add(1)?
+            cytra.actor("Counter", c.name).call("get", "null")?
+        }
+        // The other actor calls back into this one, from another node when it lives there.
+        "pingpong" => {
+            let _ = add(1)?
+            cytra.actor("Counter", cytra.decode<str>(payload)?).call("bounce", cytra.encode(c.name).view_of())?
+        }
+        "bounce" => cytra.actor("Counter", cytra.decode<str>(payload)?).call("get", "null")?
+        "recurse" => {
+            let depth = cytra.decode<u64>(payload)?
+            if depth == 0 { return cytra.encode(value()?) }
+            cytra.actor("Counter", c.name).call("recurse", cytra.encode(depth - 1).view_of())?
+        }
+        _ => fail cytra.error("unknown method $method")
+    }
+}
+
+fn alarm() needs { cytra.Host } fails { cytra.Error } {
+    if cytra.storage.get_json<bool>("flaky")? ?? false {
+        // Count the attempt, call out (which commits it), then fail the first time: the alarm
+        // must still be retried.
+        let attempts = (cytra.storage.get_json<i64>("flaky_attempts")? ?? 0) + 1
+        cytra.storage.put_json("flaky_attempts", attempts)?
+        let _ = cytra.kv("CACHE").get("probe")?
+        if attempts < 2 { fail cytra.error("first attempt fails after an outbound call") }
+        cytra.storage.put_json("flaky", false)?
+    }
+    let _ = add(100)?
+}
+
+fn answer(r: Result<std.bytes.Bytes, cytra.Error>) -> cytra.Response {
+    match r {
+        .Ok(b) => cytra.Response.new(200, b.view_of())
+        .Err(e) => cytra.Response.new(409, e.message)
+    }
+}
+
+fn worker(req: cytra.Request) -> cytra.Response needs { cytra.Host } fails { cytra.Error } {
+    let segs = req.segments()
+    if segs.len() == 0 { return cytra.Response.not_found() }
+    let name = if segs.len() > 1 { segs[1].clone() } else { "" }
+    match segs[0] {
+        "counter" if segs.len() >= 2 => {
+            let query = req.url[req.url.find("?") ?? req.url.len()..req.url.len()].clone()
+            let url = "/${std.text.join(segs.slice(2, segs.len()), "/")}$query"
+            cytra.actor("Counter", name).fetch(cytra.Request { url, ..req.clone() })?
+        }
+        "total" if segs.len() == 2 => {
+            let total: i64 = 0
+            for one in name.split(",") { total += cytra.actor("Counter", one).call_json<Option<bool>, i64>("get", .None)? }
+            cytra.Response.text("$total")
+        }
+        "kv" if segs.len() == 2 => {
+            let kv = cytra.kv("CACHE")
+            if req.method == "PUT" {
+                kv.put(name, req.body.view_of())?
+                cytra.Response.status(204)
+            } else {
+                match kv.get(name)? {
+                    .Some(v) => cytra.Response.text(cytra.text_of(v.view_of())?)
+                    .None => cytra.Response.not_found()
+                }
+            }
+        }
+        "selfcall" if segs.len() == 2 => answer(try cytra.actor("Counter", name).call("selfcall", "null"))
+        "pingpong" if segs.len() == 3 => answer(try cytra.actor("Counter", name).call("pingpong", cytra.encode(segs[2]).view_of()))
+        "recurse" if segs.len() == 3 => answer(try cytra.actor("Counter", name).call("recurse", segs[2]))
+        "files" if segs.len() >= 2 => {
+            let files = cytra.bucket("FILES")
+            let key = std.text.join(segs.slice(1, segs.len()), "/")
+            match req.method {
+                "PUT" => { files.put(key, req.body.view_of())?; cytra.Response.status(204) }
+                "DELETE" => { files.delete(key)?; cytra.Response.status(204) }
+                _ if key == "_list" => cytra.Response.text(std.text.join(files.list("", 100)?, "\n"))
+                _ => match files.get(key)? {
+                    .Some(b) => cytra.Response.new(200, b.view_of())
+                    .None => cytra.Response.not_found()
+                }
+            }
+        }
+        "hello" => cytra.Response.text("hello from ${cytra.env("GREETING_TARGET")? ?? "cytra"}")
+        _ => cytra.Response.not_found()
+    }
+}
+
+pub struct App { counters: cytra.Instances<Counter> }
+impl cytra.State for App {
+    fn close(move s: App) {
+        let App { counters } = move s
+        cytra.Instances.close(move counters)
+    }
+}
+
+fn App.handle(app: App, event: cytra.Event) -> std.bytes.Bytes needs { cytra.Host } fails { cytra.Error } {
+    match event {
+        .Fetch(req) => cytra.reply(worker(req)?)
+        .Actor(e) => match e.id.class {
+            "Counter" => cytra.on(app.counters, e, { id => Counter.create(id)? }, { mut c, kind => c.handle(kind)? })?
+            _ => fail cytra.error("no actor class ${e.id.class}")
+        }
+        .Scheduled { cron, at_ms } => {
+            cytra.log("cron $cron")?
+            let _ = cytra.actor("Counter", "cron").call_json<i64, i64>("add", 1)?
+            cytra.done()
+        }
+        _ => fail cytra.error("not handled")
+    }
+}
+
+fn on_event(app: App, link: cytra.Link, event: cytra.Event) -> Result<std.bytes.Bytes, cytra.Error> needs { std.sys.Net, std.sys.Clock } {
+    provide { cytra.Host.Lane(link) } { try app.handle(event) }
+}
+
+fn lane(move l: cytra.Lane<App>) needs { std.sys.Net, std.sys.Clock } { cytra.run(move l, on_event) }
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        cytra.serve(App { counters: cytra.Instances.new() }) { move l, options =>
+            std.sys.Thread.spawn(move l, options, { move x => lane(move x) })
+        }?
+    }
+}

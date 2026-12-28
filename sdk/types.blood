@@ -1,0 +1,164 @@
+/// Write durable actors in Blood. An application is one program with a stateless entry point and
+/// any number of actor classes; see `Actor` and `App`.
+namespace cytra
+
+@derive(std.Eq, Copy, std.Show) pub enum ErrorKind { Other, StepFailed, WaitTimeout, FetchTimeout, Suspended }
+
+/// Why a platform call or a handler failed.
+@derive(std.Show) pub struct Error { message: str, kind: ErrorKind = ErrorKind.Other }
+
+pub fn error(message: str) -> Error { Error { message: message.clone() } }
+pub fn Error.is_timeout(e: Error) -> bool { e.kind is .WaitTimeout | .FetchTimeout }
+/// A workflow run stopped at a step; see `Step`.
+pub fn Error.is_suspended(e: Error) -> bool { e.kind is .Suspended }
+pub fn Error.is_step_failure(e: Error) -> bool { e.kind is .StepFailed }
+
+pub struct Header { name: str, value: str }
+
+pub struct Request {
+    method: str = "GET"
+    /// Path plus query.
+    url: str = "/"
+    headers: Vec<Header> = []
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub struct Response {
+    status: u16 = 200
+    headers: Vec<Header> = []
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn find(hs: Vec<Header>, name: str) -> Option<str> {
+    for h in hs {
+        if h.name.eq_ignore_ascii_case(name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+pub fn Request.get(url: str) -> Request { Request { url: url.clone() } }
+pub fn Request.post(url: str, body: [u8]) -> Request { Request { method: "POST", url: url.clone(), body: owned(body) } }
+pub fn Request.header(r: Request, name: str) -> Option<str> { find(r.headers, name) }
+pub fn Request.path(r: Request) -> str { r.url[0..r.url.find("?") ?? r.url.len()].clone() }
+/// The path split on `/`, without empty segments.
+pub fn Request.segments(r: Request) -> Vec<str> {
+    let out: Vec<str> = []
+    let path = r.path()
+    for s in path.split("/") { if s.len() > 0 { out.push(s.clone()) } }
+    out
+}
+/// A query parameter as it was sent (not percent-decoded).
+pub fn Request.query(r: Request, name: str) -> Option<str> {
+    let q = r.url.find("?") catch { NotFound => return .None }
+    let query = r.url[q + 1..r.url.len()].clone()
+    for pair in query.split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        if pair[0..eq].eq(name) { return .Some(if eq < pair.len() { pair[eq + 1..pair.len()].clone() } else { "" }) }
+    }
+    .None
+}
+pub fn Request.text(r: Request) -> str fails { Error } { text_of(r.body.view_of())? }
+
+pub fn Response.new(status: u16, body: [u8]) -> Response { Response { status, body: owned(body) } }
+pub fn Response.text(body: str) -> Response {
+    Response { headers: [Header { name: "content-type", value: "text/plain; charset=utf-8" }], body: owned(body) }
+}
+/// Answers with an already encoded JSON document.
+pub fn Response.json(body: str) -> Response {
+    Response { headers: [Header { name: "content-type", value: "application/json" }], body: owned(body) }
+}
+pub fn Response.status(status: u16) -> Response { Response { status } }
+pub fn Response.not_found() -> Response { Response.new(404, "not found") }
+pub fn Response.header(r: Response, name: str) -> Option<str> { find(r.headers, name) }
+pub fn Response.body_text(r: Response) -> str fails { Error } { text_of(r.body.view_of())? }
+
+pub fn owned(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b)
+    out
+}
+pub fn text_of(b: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail error("not utf-8") }
+}
+pub fn encode<T: std.Json>(v: T) -> std.bytes.Bytes { owned(std.json.encode<T>(v)) }
+pub fn decode<T: std.Json>(b: [u8]) -> T fails { Error } {
+    let text = text_of(b)?
+    std.json.decode<T>(text) catch { e => fail error("json: $e") }
+}
+
+/// The identity of an actor instance.
+@derive(std.Eq, std.Show) pub struct ActorId { class: str, name: str }
+
+/// A SQLite value.
+@derive(std.Show) pub enum Value { Null, Int(i64), Real(f64), Text(str), Blob(Vec<u8>) }
+
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v { .Int(i) => .Some(i), .Real(f) => .Some(f.to_i64()), _ => .None }
+}
+pub fn Value.as_str(v: Value) -> Option<str> { if v is .Text(s) { .Some(s.clone()) } else { .None } }
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v { .Int(i) => .Some(i.to_f64()), .Real(f) => .Some(f), _ => .None }
+}
+/// The JSON rendering D1 uses: a blob is an array of byte numbers.
+pub fn Value.push_json(v: Value, mut w: std.json.Writer) {
+    match v {
+        .Null => w.null()
+        .Int(i) => w.i64(i)
+        .Real(f) => w.f64(f)
+        .Text(s) => w.str(s)
+        .Blob(b) => {
+            w.begin_array()
+            for x in b { w.u64(x.to_u64()) }
+            w.end_array()
+        }
+    }
+}
+
+pub struct Rows { columns: Vec<str> = [], rows: Vec<Vec<Value>> = [], rows_written: u64 = 0, last_row_id: i64 = 0 }
+
+/// The first column of the first row, as an integer.
+pub fn Rows.scalar_i64(r: Rows) -> Option<i64> {
+    if r.rows.len() == 0 || r.rows[0].len() == 0 { return .None }
+    r.rows[0][0].as_i64()
+}
+/// The rows as a JSON array of objects.
+pub fn Rows.push_json(r: Rows, mut w: std.json.Writer) {
+    w.begin_array()
+    for row in r.rows {
+        w.begin_object()
+        for i in 0..row.len() {
+            w.key(r.columns[i])
+            row[i].push_json(mut w)
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+pub enum Message { Text(str), Binary(std.bytes.Bytes) }
+
+pub struct Socket { id: str, tags: Vec<str>, attachment: Option<std.bytes.Bytes> }
+
+pub struct QueueMessage {
+    /// Stable across redeliveries.
+    id: str
+    timestamp_ms: i64
+    body: std.bytes.Bytes
+    /// Delivery attempts, including this one.
+    attempts: u64
+    settled: Settled = Settled.No
+}
+@derive(Copy) pub enum Settled { No, Ack, Retry { delay_s: Option<u64> } }
+pub struct Batch { queue: str, messages: Vec<QueueMessage> }
+
+pub fn QueueMessage.ack(mut m: QueueMessage) { m.settled = .Ack }
+pub fn QueueMessage.retry(mut m: QueueMessage, delay_s: Option<u64>) { m.settled = .Retry { delay_s } }
+
+pub enum Backoff { Constant, Linear, Exponential }
+/// How often a failed workflow step runs again.
+pub struct Retry { limit: u64 = 5, delay_ms: u64 = 10_000, backoff: Backoff = Backoff.Exponential }
+
+pub struct WorkflowEvent { instance: str, payload: std.bytes.Bytes, timestamp_ms: i64 }
+pub struct InstanceInfo { status: str, output: Option<str>, error: Option<str> }
+
+

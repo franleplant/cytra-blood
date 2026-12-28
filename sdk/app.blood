@@ -1,0 +1,175 @@
+namespace cytra
+
+/// One event for the application, as `run` hands it to the program's handler. Answer `Fetch` with
+/// `reply`, `Workflow` with the run's JSON output, and the others with `done()`.
+pub enum Event {
+    /// Every public request that is not a static asset.
+    Fetch(Request)
+    /// An event for one actor; see `on`.
+    Actor(ActorEvent)
+    Scheduled { cron: str, at_ms: i64 }
+    /// A batch from a consumed queue; answer it with `settle`.
+    Queue(Batch)
+    /// One run of a workflow instance. It is replayed from the start after every suspension, and
+    /// finished steps return their stored results.
+    Workflow { class: str, event: WorkflowEvent, steps: Map<str, StepResult> }
+}
+
+pub struct ActorEvent { id: ActorId, activation: u64, kind: Kind }
+/// What happened to the actor.
+pub enum Kind {
+    Fetch(Request)
+    /// A call from another actor or the entry point: a method and an opaque payload, JSON by
+    /// convention.
+    Call { method: str, payload: std.bytes.Bytes }
+    Alarm
+    SocketMessage { conn: str, message: Message }
+    /// The client closed the connection, or it was lost (code 1006).
+    SocketClose { conn: str, code: u16, reason: str, was_clean: bool }
+    /// The actor left this node. `on` handles it.
+    Drop
+}
+
+/// The resident instances of one actor class. An instance is in-memory state: it lives while the
+/// actor is resident and is made again after an eviction, a move or a failed event. Durable state
+/// belongs in `cytra.storage`.
+pub struct Instances<T> { live: Mutex<Map<u64, T>> }
+pub fn Instances.new<T: std.Portable + std.Storable>() -> Instances<T> { Instances<T> { live: Mutex.new(Map.new()) } }
+
+pub fn Instances.close<T: std.Portable + std.Storable>(move all: Instances<T>) {
+    let Instances { live } = move all
+    let _ = Mutex.into_inner(move live)
+}
+
+/// Runs an event on its actor. One instance exists per id, fleet-wide, and its events run one at
+/// a time. `create` makes the instance when the activation has none in memory. A re-entrant event
+/// finds the instance taken by the outer one and gets a second.
+pub fn on<T: std.Portable + std.Storable>(
+    all: Instances<T>, event: ActorEvent,
+    create: ActorId -> T from { create } fails E,
+    handle: (mut T, Kind) -> std.bytes.Bytes from { handle } fails E,
+) -> std.bytes.Bytes fails E {
+    let key = event.activation
+    let taken = Mutex.with(all.live, { mut m => m.remove(key) })
+    if event.kind is .Drop { return done() }
+    let actor: T = match move taken {
+        .Some(a) => a
+        .None => create(event.id)?
+    }
+    let out = handle(mut actor, event.kind)?
+    Mutex.with(all.live, { mut m => m.insert(key, actor) })
+    out
+}
+
+pub fn reply(r: Response) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(r.body.len() + 256)
+    cytra.codec.put_response(mut out, r)
+    out
+}
+pub fn done() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+/// Answers a queue batch: acknowledges what the handler left unsettled, or retries it when the
+/// handler failed.
+pub fn settle(batch: Batch, outcome: Result<(), Error>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    match outcome {
+        .Err(e) => { out.push_byte(1); cytra.wire.put_str(mut out, e.message) }
+        .Ok(_) => out.push_byte(0)
+    }
+    out.push_u32_le(batch.messages.len().to_u32())
+    for m in batch.messages {
+        cytra.wire.put_str(mut out, m.id)
+        match m.settled {
+            .No => out.push_byte(0)
+            .Ack => out.push_byte(1)
+            .Retry { delay_s } => { out.push_byte(2); out.push_u64_le(delay_s ?? std.u64.MAX) }
+        }
+    }
+    out
+}
+
+pub enum StepResult { Done(str), Failed(str), TimedOut(str) }
+
+/// The steps of one workflow run. When a run has to stop at a step, the step fails with
+/// `Error.is_suspended`: pass it on with `?`. A run that swallows it is stopped all the same.
+pub struct Step { finished: Map<str, StepResult> }
+pub fn Step.new(finished: Map<str, StepResult>) -> Step { Step { finished: finished.clone() } }
+
+fn suspended() -> Error { Error { message: "suspended", kind: .Suspended } }
+
+pub fn Retry.none() -> Retry { Retry { limit: 0, delay_ms: 0, backoff: .Constant } }
+
+fn Step.known(s: Step, name: str) -> Option<str> fails { Error } {
+    match s.finished.get_view(name) {
+        .Some(r) => match r {
+            .Done(json) => .Some(json.clone())
+            .Failed(e) => fail Error { message: e.clone(), kind: .StepFailed }
+            .TimedOut(e) => fail Error { message: e.clone(), kind: .WaitTimeout }
+        }
+        .None => .None
+    }
+}
+
+/// Runs `body` once and stores its result durably; a replay returns the stored result. A failed
+/// attempt is retried per `retry`, then fails the step with `Error.is_step_failure`.
+pub fn Step.run<T: std.Json>(mut s: Step, name: str, retry: Retry, body: () -> Result<T, Error> from { body }) -> T needs { Host } fails { Error } {
+    if s.known(name)? is .Some(json) { return decode<T>(std.bytes.of_str(json).view_of())? }
+    let b = cytra.args.one(name)
+    b.push_u64_le(retry.limit)
+    b.push_u64_le(retry.delay_ms)
+    b.push_byte(match retry.backoff { .Constant => 0, .Linear => 1, .Exponential => 2 })
+    let _ = Host.call(cytra.op.STEP_BEGIN, b)?
+    match move body() {
+        .Ok(v) => {
+            let json = std.json.encode<T>(v)
+            let out = Host.call(cytra.op.STEP_DONE, cytra.args.two(name, json))?
+            // The node refuses an oversized result as a failed step.
+            if out.len() > 0 { finish(out)? }
+            s.finished.insert(name.clone(), .Done(json))
+            v
+        }
+        .Err(e) => {
+            finish(Host.call(cytra.op.STEP_FAILED, cytra.args.two(name, e.message))?)?
+            fail suspended()
+        }
+    }
+}
+
+/// An answer to a step: empty to suspend, or the step's final failure.
+fn finish(out: std.bytes.Bytes) fails { Error } {
+    if out.len() == 0 { fail suspended() }
+    let r = cytra.wire.Reader {}
+    let e = cytra.codec.get_error(mut r, out.view_of()) catch { _ => fail cytra.args.bad() }
+    fail e
+}
+
+/// Suspends the run for `ms` milliseconds.
+pub fn Step.sleep(mut s: Step, name: str, ms: u64) needs { Host } fails { Error } {
+    if s.known(name)? is .Some(_) { return }
+    let b = cytra.args.one(name)
+    b.push_u64_le(ms)
+    let _ = Host.call(cytra.op.STEP_SLEEP, b)?
+    fail suspended()
+}
+
+pub struct Received { event_type: str, payload: str, timestamp_ms: i64 }
+
+/// Suspends until an event of `event_type` arrives, or fails with `Error.is_timeout`.
+pub fn Step.wait_for_event(mut s: Step, name: str, event_type: str, timeout_ms: u64) -> Received needs { Host } fails { Error } {
+    if s.known(name)? is .Some(raw) { return received(raw)? }
+    let b = cytra.args.two(name, event_type)
+    b.push_u64_le(timeout_ms)
+    let out = Host.call(cytra.op.STEP_WAIT, b)?
+    if out.len() == 0 { fail suspended() }
+    let raw = text_of(out.view_of())?
+    s.finished.insert(name.clone(), .Done(raw.clone()))
+    received(raw)?
+}
+
+/// A received event is stored as `<timestamp> <type> <payload JSON>`.
+fn received(raw: str) -> Received fails { Error } {
+    let a = raw.find(" ") catch { NotFound => fail cytra.args.bad() }
+    let b = raw.find_from(" ", a + 1) catch { NotFound => fail cytra.args.bad() }
+    let timestamp_ms = std.num.parse_i64(raw[0..a]) catch { _ => fail cytra.args.bad() }
+    Received { event_type: raw[a + 1..b].clone(), payload: raw[b + 1..raw.len()].clone(), timestamp_ms }
+}
