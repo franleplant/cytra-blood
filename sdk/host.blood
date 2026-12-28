@@ -1,0 +1,93 @@
+namespace cytra
+
+/// Everything outside an actor. It is the only service a handler may ask for, so the compiler
+/// refuses an actor that opens a file, a socket or a thread.
+pub service Host {
+    /// Sends one host call and returns its answer (empty for the calls in `cytra.op.is_oneway`).
+    fn call(code: u8, args: std.bytes.Bytes) -> std.bytes.Bytes fails { Error };
+    fn now_ms() -> i64;
+}
+
+/// The node, over a lane.
+pub layer Host.Lane(link: view Link): Host needs { std.sys.Net, std.sys.Clock } {
+    fn call(code: u8, args: std.bytes.Bytes) -> std.bytes.Bytes fails { Error } {
+        link.call(code, args.view_of())?
+    }
+    fn now_ms() -> i64 { std.sys.Clock.wall().ns / 1_000_000 }
+}
+
+/// One end of a lane.
+pub linear struct Link { io: Mutex<LaneIo>, fd: std.os.Fd }
+pub fn Link.new(move fd: std.os.Fd) -> Link { Link { io: Mutex.new(LaneIo {}), fd: move fd } }
+pub fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { io, fd } = move l
+    let _ = Mutex.into_inner(move io)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Buffers of one end of a lane.
+pub struct LaneIo {
+    rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    /// The current message's payload, past its code, is `rx[from..to]`.
+    from: u64 = 0
+    to: u64 = 0
+}
+
+fn Link.call(l: Link, code: u8, args: [u8]) -> std.bytes.Bytes needs { std.sys.Net } fails { Error } {
+    Mutex.with(l.io, { mut io => io.exchange(l.fd, code, args)? })
+}
+
+/// One host call: sends it, with the one-way calls queued before it, and waits for the answer.
+fn LaneIo.exchange(mut l: LaneIo, fd: std.os.Fd, code: u8, args: [u8]) -> std.bytes.Bytes needs { std.sys.Net } fails { Error } {
+    push_frame(mut l.tx, code, args)
+    let oneway = cytra.op.is_oneway(code)
+    if !oneway || l.tx.len() >= 1_048_576 { l.flush(fd)? }
+    if oneway { return std.bytes.Bytes.new() }
+    let tag = l.receive(fd)?
+    let out = owned(l.body())
+    if tag == cytra.op.REPLY_OK { return out }
+    let r = cytra.wire.Reader {}
+    let e = cytra.codec.get_error(mut r, out.view_of()) catch { cytra.wire.Malformed { .. } => fail cytra.args.bad() }
+    fail e
+}
+
+pub fn push_frame(mut tx: std.bytes.Bytes, code: u8, body: [u8]) {
+    tx.push_u32_le((body.len() + 1).to_u32())
+    tx.push_byte(code)
+    tx.push_bytes(body)
+}
+
+pub fn LaneIo.body(l: LaneIo) -> [u8] { l.rx.view_of()[l.from..l.to] }
+pub fn LaneIo.body_len(l: LaneIo) -> u64 { l.to - l.from }
+
+pub fn LaneIo.flush(mut l: LaneIo, fd: std.os.Fd) needs { std.sys.Net } fails { Error } {
+    if l.tx.len() == 0 { return }
+    std.sys.Net.send(fd, l.tx.view_of()) catch { std.sys.IoError { kind, .. } => fail error("lane closed: $kind") }
+    l.tx.clear()
+}
+
+/// Waits for the next message and returns its code.
+pub fn LaneIo.receive(mut l: LaneIo, fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    if l.to == l.rx.len() {
+        l.rx.clear()
+        l.from = 0
+        l.to = 0
+    }
+    let start = l.to
+    while true {
+        let have = l.rx.len() - start
+        if have >= 5 {
+            let r = cytra.wire.Reader { at: start }
+            let n = r.u32(l.rx.view_of()) catch { _ => fail error("lane framing") }
+            if have >= 4 + n {
+                l.from = start + 5
+                l.to = start + 4 + n
+                return l.rx.view_of()[start + 4]
+            }
+        }
+        let got = std.sys.Net.recv_upto(fd, mut l.rx, 262_144) catch { std.sys.IoError { kind, .. } => fail error("lane closed: $kind") }
+        if got == 0 { fail error("lane closed") }
+    }
+    0
+}

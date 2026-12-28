@@ -1,0 +1,36 @@
+namespace cytra_node
+
+fn sql_refused(sql: str) -> bool { (try statements(sql)) is .Err(_) }
+
+test "application SQL cannot leave its transaction or reach the node's tables" {
+    for sql in ["COMMIT", "/* x */ rollback", "-- c\nPRAGMA page_size", "SELECT 1; SAVEPOINT a", "SELECT * FROM _cytra_kv", "SELECT * FROM \"_CYTRA_kv\"", "CREATE TEMP TABLE t(a)", "ATTACH 'x' AS y"] {
+        assert sql_refused(sql)
+    }
+    for sql in ["SELECT 'COMMIT; _cytra_kv'", "SELECT 1 -- COMMIT", "INSERT INTO t VALUES (1)"] { assert !sql_refused(sql) }
+}
+
+test "scripts split at the semicolons that end statements" {
+    assert statements("SELECT ';'; SELECT 2;  ;")?.len() == 2
+    let trigger = "CREATE TRIGGER t AFTER INSERT ON a BEGIN UPDATE a SET x = CASE WHEN 1 THEN 2 END; DELETE FROM b; END"
+    assert statements("$trigger; SELECT 1")?.len() == 2
+}
+
+test "cron expressions" {
+    // 2026-12-28 00:00 UTC, a Monday.
+    let monday: i64 = 1_798_416_000 / 60
+    assert cron_matches("* * * * *", monday)
+    assert cron_matches("0 0 28 12 *", monday)
+    assert cron_matches("*/15 0 * * 1-5", monday + 45)
+    assert !cron_matches("*/15 0 * * 1-5", monday + 46)
+    assert !cron_matches("0 0 * * 0", monday)
+    assert cron_matches("0 0 * * 7", monday - 1440)
+    // Two restricted days: either will do.
+    assert cron_matches("0 0 1 * 1", monday)
+}
+
+test "redirect rules are checked at deployment" {
+    assert parse_redirects("# c\n/a /b 301\n/x/* /y/:splat")?.len() == 2
+    assert (try parse_redirects("/a /b 418")) is .Err(_)
+    assert (try parse_redirects("/a")) is .Err(_)
+    assert (try parse_redirects("/a https://example.com/ 200")) is .Err(_)
+}

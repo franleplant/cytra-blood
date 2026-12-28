@@ -1,0 +1,8 @@
+Package {
+    name: "queues_workflows"
+    version: "0.1.0"
+    entry: "queues_workflows.main"
+    deps: [
+        Dep { name: "cytra", caps: [.Clock, .Env, .Net, .Scheduler] }
+    ]
+}

@@ -1,0 +1,354 @@
+/// Hibernatable WebSockets. The node that took the upgrade holds the client's connection. The
+/// actor's database holds the connection's id, tags and attachment, so the actor can leave memory
+/// or move while the connection stays. An id is `<address of the holder>!<random>`.
+namespace cytra_node
+
+/// Asks an actor for the ids of its connections.
+const SOCKETS: u8 = 104
+pub const UPGRADE_HEADER: str = "cytra-upgrade"
+pub const CELL_HEADER: str = "cytra-cell"
+const MAX_MESSAGE: u64 = 1_048_576
+
+/// A client's connection. Its reader thread and the threads that send share it.
+pub struct ClientSocket { state: Mutex<SocketState>, raw: i32 }
+/// The reader waits for input without the lock, and takes it only to read what is there.
+pub linear struct SocketState {
+    fd: std.os.Fd
+    /// Frames sent before the upgrade was answered.
+    early: std.bytes.Bytes = std.bytes.Bytes.new()
+    open: bool = false
+    closed: bool = false
+}
+linear struct Held { id: str, socket: Shared<ClientSocket> }
+pub linear struct Sockets { index: Map<str, u64>, held: Vec<Held> }
+
+pub fn Sockets.new() -> Sockets { Sockets { index: Map.new(), held: Vec.new_linear<Held>() } }
+pub fn ClientSocket.release(move s: Shared<ClientSocket>) needs { std.sys.Net } {
+    Shared.release_with(move s, { move c =>
+        let ClientSocket { state, raw: _ } = move c
+        let SocketState { fd, .. } = Mutex.into_inner(move state)
+        std.sys.Net.close_quiet(move fd)
+    })
+}
+fn Sockets.add(mut s: Sockets, id: str, move socket: Shared<ClientSocket>) {
+    s.index.insert(id.clone(), s.held.len())
+    s.held.push_linear(Held { id: id.clone(), socket: move socket })
+}
+fn Sockets.find(s: Sockets, id: str) -> Option<Shared<ClientSocket>> {
+    match s.index.get_cloned(id) { .Some(i) => .Some(s.held[i].socket.share()), .None => .None }
+}
+fn Node.forget_socket(n: Node, id: str) needs { std.sys.Net } {
+    let gone = Mutex.with(n.sockets, { mut s => s.take(id) })
+    if move gone is .Some(h) {
+        let Held { id: _, socket } = move h
+        ClientSocket.release(move socket)
+    }
+}
+fn Sockets.take(mut s: Sockets, id: str) -> Option<Held> {
+    let .Some(i) = s.index.remove(id) else { return .None }
+    let last = s.held.len() - 1
+    if i != last {
+        let moved = s.held[last].id.clone()
+        s.index.insert(moved, i)
+    }
+    (try s.held.swap_remove(i)).ok()
+}
+
+/// Sends a frame, or keeps it until the upgrade is answered.
+fn ClientSocket.send(c: ClientSocket, frame: std.bytes.Bytes, last: bool) needs { std.sys.Net } {
+    Mutex.with(c.state, { mut s =>
+        if !s.closed {
+            if s.open { std.sys.Net.send(s.fd, frame.view_of()) ?? () } else { s.early.push_bytes(frame.view_of()) }
+            if last { s.closed = true }
+        }
+    })
+}
+
+/// Sends the answer to the upgrade and the frames that waited for it.
+fn ClientSocket.open_with(c: ClientSocket, answer: std.bytes.Bytes) needs { std.sys.Net } {
+    Mutex.with(c.state, { mut s =>
+        let b = answer.clone()
+        b.push_bytes(s.early.view_of())
+        std.sys.Net.send(s.fd, b.view_of()) ?? ()
+        s.open = true
+    })
+}
+
+/// Waits for input and appends it to `rx`. False at the end of the connection.
+fn ClientSocket.receive(c: ClientSocket, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if !web.wait_raw(c.raw, .None) { return false }
+    Mutex.with(c.state, { mut s => (std.sys.Net.recv_upto(s.fd, mut rx, 65_536) ?? 0) > 0 })
+}
+
+/// Encodes a server frame.
+pub fn frame(opcode: u8, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 10)
+    b.push_byte(128 | opcode)
+    if body.len() < 126 {
+        b.push_byte(body.len().to_u8())
+    } else if body.len() < 65536 {
+        b.push_byte(126)
+        b.push_byte((body.len() >> 8).to_u8())
+        b.push_byte((body.len() & 255).to_u8())
+    } else {
+        b.push_byte(127)
+        for i in 0..8 { b.push_byte(((body.len() >> (56 - i * 8).to_u32()) & 255).to_u8()) }
+    }
+    b.push_bytes(body)
+    b
+}
+fn close_frame(code: u16, reason: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    // 1005 and 1006 say that there was no code, and never go on the wire.
+    if code != 1005 && code != 1006 {
+        b.push_byte((code >> 8).to_u8())
+        b.push_byte((code & 255).to_u8())
+        b.push_str(reason)
+    }
+    frame(8, b.view_of())
+}
+fn encode_out(body: OutBody) -> (std.bytes.Bytes, bool) {
+    match body {
+        .Message(m) => match m { .Text(s) => (frame(1, s), false), .Binary(x) => (frame(2, x.view_of()), false) }
+        .Close { code, reason } => (close_frame(code, reason), true)
+    }
+}
+
+/// Sends a message to a client, through the node that holds its connection.
+pub fn Node.deliver(n: Node, o: Outgoing) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let holder = dec(o.conn[0..o.conn.find("!") ?? 0])
+    let (bytes, last) = encode_out(o.body)
+    let there = if holder == n.options.advertise { n.send_here(o.conn, bytes, last) } else { n.send_there(holder, o.conn, bytes, last) }
+    if !there { n.enqueue(.CheckSockets(o.cell.clone())) }
+}
+
+/// False when this node does not hold the connection.
+pub fn Node.send_here(n: Node, id: str, bytes: std.bytes.Bytes, last: bool) -> bool needs { std.sys.Net } {
+    let found = Mutex.with(n.sockets, { s => s.find(id) })
+    match move found {
+        .Some(s) => {
+            Shared.with(s, { c => c.send(bytes, last) })
+            ClientSocket.release(move s)
+            true
+        }
+        .None => false
+    }
+}
+
+/// The connection id the front node gave the upgrade request this event handles.
+fn upgrade_id(event: [u8]) -> str fails { Fail } {
+    let r = cytra.wire.Reader {}
+    let q = try {
+        let _ = r.u64(event)?
+        let _ = r.str(event)?
+        let _ = r.str(event)?
+        cytra.codec.get_request(mut r, event)?
+    } catch { _ => fail failed("not a WebSocket upgrade") }
+    let .Some(id) = q.header(UPGRADE_HEADER) else { fail failed("not a WebSocket upgrade") }
+    id
+}
+
+fn accept_socket(mut b: Body, id: str, args: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let r = cytra.wire.Reader {}
+    let (tags, attachment) = try { (r.strs(args)?, r.opt_bytes(args)?) } catch { _ => fail malformed() }
+    begin(mut b)?
+    let _ = run(mut b, "INSERT INTO _cytra_ws(id, tags, attachment) VALUES (?, ?, ?)", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(std.json.encode(tags)), blob_or_null(attachment)])?
+}
+fn blob_or_null(b: Option<std.bytes.Bytes>) -> bsqlite.OwnedVal { match b { .Some(x) => bsqlite.OwnedVal.blob(x.view_of()), .None => .Null } }
+
+fn socket_call(mut b: Body, key: str, code: u8, args: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+    let r = cytra.wire.Reader {}
+    let out = std.bytes.Bytes.new()
+    match code {
+        cytra.op.WS_SEND => {
+            let (conn, message) = try { (r.str(args)?, cytra.codec.get_message(mut r, args)?) } catch { _ => fail malformed() }
+            b.sends.push(Outgoing { conn, cell: key.clone(), body: .Message(message) })
+        }
+        cytra.op.WS_CLOSE => {
+            let (conn, lo, hi, reason) = try { (r.str(args)?, r.byte(args)?, r.byte(args)?, r.str(args)?) } catch { _ => fail malformed() }
+            // It is gone for the actor at once, and brings no close event.
+            begin(mut b)?
+            let _ = run(mut b, "DELETE FROM _cytra_ws WHERE id = ?", [bsqlite.OwnedVal.text(conn)])?
+            b.sends.push(Outgoing { conn, cell: key.clone(), body: .Close { code: lo.to_u16() | (hi.to_u16() << 8), reason } })
+        }
+        cytra.op.WS_ATTACH => {
+            let (conn, attachment) = try { (r.str(args)?, r.opt_bytes(args)?) } catch { _ => fail malformed() }
+            begin(mut b)?
+            let _ = run(mut b, "UPDATE _cytra_ws SET attachment = ? WHERE id = ?", [blob_or_null(attachment), bsqlite.OwnedVal.text(conn)])?
+        }
+        _ => {
+            let rows = if code == cytra.op.WS_GET {
+                query(mut b, "SELECT id, tags, attachment FROM _cytra_ws WHERE id = ?", [bsqlite.OwnedVal.text(r.str(args) catch { _ => fail malformed() })])?
+            } else {
+                query(mut b, "SELECT id, tags, attachment FROM _cytra_ws ORDER BY id", [])?
+            }
+            let tag = if code == cytra.op.WS_LIST && args.len() > 0 && args[0] == 1 { r.at = 1; Option.Some(r.str(args) catch { _ => fail malformed() }) } else { Option<str>.None }
+            let all: Vec<cytra.Socket> = []
+            for row in rows.rows {
+                let tags = std.json.decode<Vec<str>>(row.vals[1].as_str() ?? "[]") catch { _ => [] }
+                let wanted = match tag { .Some(t) => tags.contains(t), .None => true }
+                if wanted {
+                    let attachment = match row.vals[2] { .Blob(x) => Option.Some(cytra.owned(x.view_of())), _ => Option<std.bytes.Bytes>.None }
+                    all.push(cytra.Socket { id: row.vals[0].as_str() ?? "", tags, attachment })
+                }
+            }
+            out.push_u32_le(all.len().to_u32())
+            for s in all { cytra.codec.put_socket(mut out, s) }
+        }
+    }
+    out
+}
+
+/// Whether the actor knows the connection an event is about; `gone` forgets it.
+fn Node.has_socket(n: Node, i: u64, event: [u8], gone: bool) -> bool needs { std.sys.Fs } fails { Fail } {
+    let r = cytra.wire.Reader {}
+    let id = r.str(event) catch { _ => fail malformed() }
+    Mutex.with(n.slots[i].body, { mut b =>
+        if gone {
+            begin(mut b)?
+            run(mut b, "DELETE FROM _cytra_ws WHERE id = ?", [bsqlite.OwnedVal.text(id)])? > 0
+        } else {
+            query(mut b, "SELECT 1 FROM _cytra_ws WHERE id = ?", [bsqlite.OwnedVal.text(id)])?.len() > 0
+        }
+    })
+}
+
+fn Node.socket_ids(n: Node, i: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+    let got = Mutex.with(n.slots[i].body, { mut b => query(mut b, "SELECT id FROM _cytra_ws", [])? })
+    let ids: Vec<str> = []
+    for row in got.rows { ids.push(row.vals[0].as_str() ?? "") }
+    let out = std.bytes.Bytes.new()
+    cytra.wire.put_strs(mut out, ids)
+    out
+}
+
+/// Tells an actor about connections that no node holds any more, as closed with code 1006.
+fn Node.check_sockets(n: Node, key: str) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let none = std.bytes.Bytes.new()
+    let raw = n.invoke(key, SOCKETS, none.view_of(), [])?
+    let r = cytra.wire.Reader {}
+    for id in r.strs(raw.view_of()) catch { _ => fail malformed() } {
+        let holder = dec(id[0..id.find("!") ?? 0])
+        let held = if holder == n.options.advertise { Mutex.with(n.sockets, { s => s.index.contains(id) }) } else { n.holds(holder, id) }
+        if !held { n.socket_closed(key, id, 1006, "", false)? }
+    }
+}
+
+fn Node.socket_closed(n: Node, key: str, id: str, code: u16, reason: str, clean: bool) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let b = std.bytes.Bytes.new()
+    cytra.wire.put_str(mut b, id)
+    b.push_u32_le(code.to_u32())
+    cytra.wire.put_str(mut b, reason)
+    cytra.wire.put_bool(mut b, clean)
+    let _ = n.invoke(key, cytra.op.EV_WS_CLOSE, b.view_of(), [])?
+}
+
+fn accept_token(key: str) -> str {
+    std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+}
+
+/// Answers an upgrade request, and serves the connection until it ends.
+fn Node.serve_socket(n: Node, socket: Shared<ClientSocket>, rest: std.bytes.Bytes, asked: web.Request) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let id = "${enc(n.options.advertise)}!${random_id()}"
+    Mutex.with(n.sockets, { mut s => s.add(id, socket.share()) })
+    let q = asked.clone()
+    let client_key = q.header("sec-websocket-key") ?? ""
+    q.push_header(UPGRADE_HEADER, id)
+    let answer = n.entry(q)
+    let cell = if answer.status == 101 { answer.header(CELL_HEADER) } else { Option<str>.None }
+    match cell {
+        .Some(key) => {
+            let head = web.Response { status: 101 }
+            head.push_header("upgrade", "websocket")
+            head.push_header("connection", "Upgrade")
+            head.push_header("sec-websocket-accept", accept_token(client_key))
+            Shared.with(socket, { s => s.open_with(web.encode_head(head)) })
+            Shared.with(socket, { s => n.read_socket(s, key, id, rest) })
+        }
+        .None => {
+            if answer.status == 101 { answer = web.Response.text(500, "101 without an accepted WebSocket") }
+            answer.push_header("connection", "close")
+            answer.push_header("content-length", "${answer.body.len()}")
+            Shared.with(socket, { s => s.open_with(web.encode_plain(answer)) })
+        }
+    }
+    n.forget_socket(id)
+}
+
+/// Reads frames and hands whole messages to the actor, one at a time.
+fn Node.read_socket(n: Node, s: ClientSocket, key: str, id: str, rest: std.bytes.Bytes) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let rx = rest.clone()
+    let message = std.bytes.Bytes.new()
+    let kind: u8 = 0
+    let end: (u16, str, bool) = (1006, "", false)
+    while true {
+        let f = next_frame(s, mut rx) catch { _ => break }
+        match f.opcode {
+            8 => {
+                let p = f.body.view_of()
+                let code: u16 = if p.len() >= 2 { (p[0].to_u16() << 8) | p[1].to_u16() } else { 1005 }
+                let reason = if p.len() > 2 { std.text.from_utf8_slice(p[2..p.len()]) ?? "" } else { "" }
+                s.send(close_frame(code, reason), true)
+                end = (code, reason, true)
+                break
+            }
+            9 => s.send(frame(10, f.body.view_of()), false)
+            10 => {}
+            _ => {
+                if f.opcode != 0 { message.clear(); kind = f.opcode }
+                message.push_bytes(f.body.view_of())
+                if message.len() > MAX_MESSAGE { s.send(close_frame(1009, "message too big"), true); break }
+                if f.fin {
+                    let b = std.bytes.Bytes.with_capacity(message.len() + 128)
+                    cytra.wire.put_str(mut b, id)
+                    b.push_byte(if kind == 2 { 1 } else { 0 })
+                    cytra.wire.put_bytes(mut b, message.view_of())
+                    match try n.invoke(key, cytra.op.EV_WS_MESSAGE, b.view_of(), []) {
+                        .Ok(_) => {}
+                        .Err(e) => log("websocket message for $key failed: ${e.message}")
+                    }
+                }
+            }
+        }
+    }
+    // Nothing can reach the client now; the actor must not think otherwise.
+    Mutex.with(s.state, { mut st => { st.closed = true } })
+    n.forget_socket(id)
+    match try n.socket_closed(key, id, end.0, end.1, end.2) {
+        .Ok(_) => {}
+        .Err(e) => { log("closing a websocket of $key failed: ${e.message}"); n.enqueue(.CheckSockets(key.clone())) }
+    }
+}
+
+struct Frame { opcode: u8, fin: bool, body: std.bytes.Bytes }
+struct Gone {}
+
+fn next_frame(s: ClientSocket, mut rx: std.bytes.Bytes) -> Frame needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Gone } {
+    want(s, mut rx, 2)?
+    let b0 = rx.view_of()[0]
+    let b1 = rx.view_of()[1]
+    // Clients must mask, and no extension was agreed on.
+    if b1 & 128 == 0 || b0 & 112 != 0 { fail Gone {} }
+    let len = (b1 & 127).to_u64()
+    let at: u64 = 2
+    if len >= 126 {
+        let size: u64 = if len == 126 { 2 } else { 8 }
+        want(s, mut rx, 2 + size)?
+        len = 0
+        for i in 0..size { len = (len << 8) | rx.view_of()[2 + i].to_u64() }
+        at += size
+    }
+    if len > MAX_MESSAGE { fail Gone {} }
+    want(s, mut rx, at + 4 + len)?
+    let body = std.bytes.Bytes.with_capacity(len)
+    let v = rx.view_of()
+    for i in 0..len { body.push_byte(v[at + 4 + i] ^ v[at + (i & 3)]) }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(v[at + 4 + len..v.len()])
+    rx = rest
+    Frame { opcode: b0 & 15, fin: b0 & 128 != 0, body }
+}
+
+fn want(s: ClientSocket, mut rx: std.bytes.Bytes, n: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Gone } {
+    while rx.len() < n { if !s.receive(mut rx) { fail Gone {} } }
+}

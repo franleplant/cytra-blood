@@ -1,0 +1,8 @@
+Package {
+    name: "assets_d1"
+    version: "0.1.0"
+    entry: "assets_d1.main"
+    deps: [
+        Dep { name: "cytra", caps: [.Clock, .Env, .Net, .Scheduler] }
+    ]
+}

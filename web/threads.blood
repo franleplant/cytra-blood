@@ -1,0 +1,57 @@
+namespace web
+
+/// Joins the threads that have ended. A server calls it on each accept, so finished connection
+/// threads do not pile up.
+pub fn reap(mut threads: Vec<std.sys.Thread<()>>) {
+    let i: u64 = 0
+    while i < threads.len() {
+        if std.sys.Thread.is_finished(threads[i]) {
+            match move (try threads.swap_remove(i)) {
+                .Ok(t) => std.sys.Thread.join(move t)
+                .Err(_) => {}
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Stack for one connection's thread. Pages are only committed when touched.
+pub fn conn_thread() -> std.sys.Thread.Options { std.sys.Thread.Options { stack_bytes: .Some(1_048_576) } }
+
+/// Percent-decodes a path or query component; malformed escapes stay as they are.
+pub fn decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+/// The path of a request target, without its query.
+pub fn path_of(url: str) -> str { url[0..url.find("?") ?? url.len()].clone() }
+
+/// A query parameter, percent-decoded.
+pub fn query_of(url: str, name: str) -> Option<str> {
+    let q = url.find("?") catch { NotFound => return .None }
+    let query = url[q + 1..url.len()].clone()
+    for pair in query.split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        if pair[0..eq].eq(name) {
+            return .Some(decode(if eq < pair.len() { pair[eq + 1..pair.len()] } else { "" }))
+        }
+    }
+    .None
+}
+
+pub fn push_hex(mut out: str, b: u8) {
+    let two = std.bytes.Bytes.with_capacity(2)
+    two.push_byte(std.enc.hex_digit_lower(b.to_u64() / 16))
+    two.push_byte(std.enc.hex_digit_lower(b.to_u64() % 16))
+    out.push(two.to_str() ?? "00")
+}
+
+/// Lowercase hexadecimal.
+pub fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { push_hex(mut out, b) }
+    out
+}

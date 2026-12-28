@@ -1,0 +1,194 @@
+/// Runs a build of Cytra through its command line only, so the same checks and measurements apply
+/// to both versions: `cytra deploy DIR` and `cytra node ...`.
+namespace bench
+
+pub struct Options {
+    /// The `cytra` program and the directory with its example applications.
+    cytra: str
+    examples: str
+    s3: str
+    /// Scratch directory; wiped at the start of every fleet.
+    dir: str
+    /// The bucket listens here, node N's public listener on +N and its internal one on +20+N.
+    port: u16
+    /// Added to every answer of the bucket.
+    s3_delay_ms: u64 = 0
+    /// Keeps the bucket in memory, which takes the disk's speed out of a measurement.
+    s3_memory: bool = false
+    s3_log: bool = false
+    ttl_ms: u64 = 3000
+    /// This build applies D1 migrations by command, not when a database is opened.
+    migrate: bool = false
+}
+
+pub struct Proc { node: u16, child: std.sys.IoChild }
+
+pub struct Fleet {
+    o: Options
+    /// Extra environment of the nodes, as `KEY=value`.
+    env: Vec<str>
+    procs: Vec<Proc>
+}
+
+pub fn pause(ms: i64) {
+    let never = std.sync.Semaphore.new(0)
+    let _ = never.acquire_timeout(1, std.time.Duration { ns: ms * 1_000_000 })
+}
+pub fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+fn io_error(e: std.sys.IoError) -> str { "$e" }
+
+/// Runs a program to its end and returns what it printed.
+fn tool(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Bad } {
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => fail bad("${cmd.program}: $kind")
+        std.sys.Nonzero { output } => fail bad("${cmd.program}: ${output.stdout}${output.stderr}")
+    }
+    out.stdout.clone()
+}
+
+fn Fleet.environment(f: Fleet) -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = []
+    for v in std.sys.Env.vars() { all.push("${v.0}=${v.1}") }
+    all.push("CYTRA_BUCKET=s3://fleet")
+    all.push("CYTRA_ENDPOINT=http://127.0.0.1:${f.o.port}")
+    all.push("CYTRA_REGION=us-east-1")
+    all.push("AWS_ACCESS_KEY_ID=local")
+    all.push("AWS_SECRET_ACCESS_KEY=local")
+    all.push("CYTRA_TTL_MS=${f.o.ttl_ms}")
+    for v in f.env { all.push(v.clone()) }
+    all
+}
+
+fn Fleet.spawn(mut f: Fleet, node: u16, program: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { Bad } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(f.environment())
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail bad("$program: ${io_error(e)}") }
+    f.procs.push_linear(Proc { node, child: move child })
+}
+
+/// A bucket with nothing in it, and no nodes.
+pub fn Fleet.open(o: Options, env: Vec<str>) -> Fleet needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Bad } {
+    if o.dir.len() < 6 { fail bad("refusing to wipe '${o.dir}'") }
+    if std.sys.Fs.exists(o.dir) ?? false { std.sys.Fs.remove_tree(o.dir) catch { e => fail bad(io_error(e)) } }
+    std.sys.Fs.make_dir_all(o.dir) catch { e => fail bad(io_error(e)) }
+    let f = Fleet { o: o.clone(), env: env.clone(), procs: Vec.new_linear<Proc>() }
+    let args: Vec<str> = ["--data", "${o.dir}/s3", "--listen", "127.0.0.1:${o.port}", "--bucket", "fleet", "--delay-ms", "${o.s3_delay_ms}"]
+    if o.s3_memory { args.push("--memory") }
+    if o.s3_log { args.push("--log") }
+    let started = try f.spawn(0, o.s3, args)
+    if started is .Err(e) { Fleet.close(move f); fail e }
+    let _ = wait_port(o.port, 5000)
+    f
+}
+
+pub fn Fleet.close(move f: Fleet) needs { std.sys.Process } {
+    let Fleet { o, env, procs } = move f
+    procs.drain_with({ move p =>
+        let Proc { node, child } = move p
+        std.sys.IoChild.abort(move child)
+    })
+}
+
+/// Deploys an example, with replacements made in its cytra.json.
+pub fn Fleet.deploy(f: Fleet, example: str, changes: Vec<(str, str)>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Bad } {
+    let source = "${f.o.examples}/$example"
+    let raw = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("$source/cytra.json", mut raw) catch { e => fail bad("$source/cytra.json: ${io_error(e)}") }
+    let text = raw.to_str() ?? ""
+    // The copy is elsewhere, so its paths become absolute.
+    for name in ["main", "directory", "migrations_dir"] { text = text.replace("\"$name\": \"", "\"$name\": \"$source/") }
+    // Builds are the caller's: this would run in the wrong directory.
+    if (try text.find("\"build\": \"")) is .Ok(at) {
+        let end = text.find_from("\"", at + 10) ?? text.len()
+        text = "${text[0..at]}\"build\": \"true${text[end..text.len()]}"
+    }
+    for c in changes {
+        if !text.contains(c.0) { fail bad("cytra.json of $example has no ${c.0}") }
+        text = text.replace(c.0, c.1)
+    }
+    let dir = "${f.o.dir}/$example"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail bad(io_error(e)) }
+    std.sys.Fs.write_atomic("$dir/cytra.json", std.bytes.of_str(text).view_of()) catch { e => fail bad(io_error(e)) }
+    let cmd = std.sys.command(f.o.cytra)
+    cmd.args = ["deploy", dir]
+    cmd.env = .Some(f.environment())
+    let _ = tool(cmd)?
+}
+
+/// Applies the migrations of a deployed example, for a build that has a command for it.
+pub fn Fleet.migrate(f: Fleet, example: str, binding: str) needs { std.sys.Process, std.sys.Env } fails { Bad } {
+    if !f.o.migrate { return }
+    let cmd = std.sys.command(f.o.cytra)
+    cmd.args = ["d1", "migrations", "apply", binding.clone(), "--path", "${f.o.dir}/$example"]
+    cmd.env = .Some(f.environment())
+    // Nodes refuse it while they start.
+    for _try in 0..20 {
+        if (try tool(cmd)) is .Ok(_) { return }
+        pause(500)
+    }
+    let _ = tool(cmd)?
+}
+
+pub fn Fleet.public(f: Fleet, node: u16) -> u16 { f.o.port + node }
+
+/// Starts node `n` (from 1) and waits until it answers.
+pub fn Fleet.start(mut f: Fleet, n: u16) needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Bad } {
+    let port = f.public(n)
+    let internal = f.o.port + 20 + n
+    let program = f.o.cytra.clone()
+    let dir = f.o.dir.clone()
+    f.spawn(n, program, [
+        "node", "--node-id", "n$n", "--data-dir", "$dir/n$n", "--listen", "127.0.0.1:$port", "--internal-listen", "127.0.0.1:$internal"
+    ])?
+    if !wait_port(port, 30_000) { fail bad("node $n does not listen") }
+}
+
+/// `kill -9`, for node `n`.
+pub fn Fleet.kill(mut f: Fleet, n: u16) needs { std.sys.Process } {
+    let all = std.mem.replace(mut f.procs, Vec.new_linear<Proc>())
+    let keep = Vec.new_linear<Proc>()
+    all.drain_with({ move p =>
+        if p.node == n {
+            let Proc { node, child } = move p
+            std.sys.IoChild.abort(move child)
+        } else {
+            keep.push_linear(move p)
+        }
+    })
+    std.mem.replace(mut f.procs, move keep).drain_with({ move p =>
+        let Proc { node, child } = move p
+        std.sys.IoChild.abort(move child)
+    })
+}
+
+pub fn Fleet.pid(f: Fleet, n: u16) -> u32 {
+    for i in 0..f.procs.len() { if f.procs[i].node == n { return f.procs[i].child.pid() } }
+    0
+}
+
+/// Sends a signal by name, such as `STOP`.
+pub fn Fleet.signal(f: Fleet, n: u16, name: str) needs { std.sys.Process } fails { Bad } {
+    let cmd = std.sys.command("kill")
+    cmd.args = ["-$name", "${f.pid(n)}"]
+    let _ = tool(cmd)?
+}
+
+/// Resident memory of node `n` and its child processes, in KiB.
+pub fn Fleet.memory_kib(f: Fleet, n: u16) -> u64 needs { std.sys.Process } {
+    let pid = "${f.pid(n)}"
+    let cmd = std.sys.command("ps")
+    cmd.args = ["-eo", "pid=,ppid=,rss="]
+    let total: u64 = 0
+    for line in (tool(cmd) ?? "").split("\n") {
+        let words: Vec<str> = []
+        for w in line.split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+        if words.len() == 3 && (words[0] == pid || words[1] == pid) { total += std.num.parse_u64(words[2]) ?? 0 }
+    }
+    total
+}
+
+@derive(std.Show) pub struct Bad { why: str }
+pub fn bad(why: str) -> Bad { Bad { why: why.clone() } }

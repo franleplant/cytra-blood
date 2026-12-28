@@ -1,0 +1,119 @@
+/// Encodings of the public types, used on both ends of a lane and between nodes.
+namespace cytra.codec
+
+pub fn put_headers(mut b: std.bytes.Bytes, hs: Vec<cytra.Header>) {
+    b.push_u32_le(hs.len().to_u32())
+    for h in hs {
+        cytra.wire.put_str(mut b, h.name)
+        cytra.wire.put_str(mut b, h.value)
+    }
+}
+pub fn get_headers(mut r: cytra.wire.Reader, b: [u8]) -> Vec<cytra.Header> fails { cytra.wire.Malformed } {
+    let n = r.u32(b)?
+    let out: Vec<cytra.Header> = []
+    for _i in 0..n {
+        let name = r.str(b)?
+        let value = r.str(b)?
+        out.push(cytra.Header { name, value })
+    }
+    out
+}
+pub fn put_request(mut b: std.bytes.Bytes, q: cytra.Request) {
+    cytra.wire.put_str(mut b, q.method)
+    cytra.wire.put_str(mut b, q.url)
+    put_headers(mut b, q.headers)
+    cytra.wire.put_bytes(mut b, q.body.view_of())
+}
+pub fn get_request(mut r: cytra.wire.Reader, b: [u8]) -> cytra.Request fails { cytra.wire.Malformed } {
+    let method = r.str(b)?
+    let url = r.str(b)?
+    let headers = get_headers(mut r, b)?
+    let body = r.bytes(b)?
+    cytra.Request { method, url, headers, body }
+}
+pub fn put_response(mut b: std.bytes.Bytes, q: cytra.Response) {
+    b.push_u16_le(q.status)
+    put_headers(mut b, q.headers)
+    cytra.wire.put_bytes(mut b, q.body.view_of())
+}
+pub fn get_response(mut r: cytra.wire.Reader, b: [u8]) -> cytra.Response fails { cytra.wire.Malformed } {
+    let lo = r.byte(b)?.to_u16()
+    let status = lo | (r.byte(b)?.to_u16() << 8)
+    let headers = get_headers(mut r, b)?
+    let body = r.bytes(b)?
+    cytra.Response { status, headers, body }
+}
+pub fn put_value(mut b: std.bytes.Bytes, v: cytra.Value) {
+    match v {
+        .Null => b.push_byte(0)
+        .Int(i) => { b.push_byte(1); cytra.wire.put_i64(mut b, i) }
+        .Real(f) => { b.push_byte(2); b.push_u64_le(f.to_bits()) }
+        .Text(s) => { b.push_byte(3); cytra.wire.put_str(mut b, s) }
+        .Blob(x) => { b.push_byte(4); cytra.wire.put_bytes(mut b, x.view_of()) }
+    }
+}
+pub fn get_value(mut r: cytra.wire.Reader, b: [u8]) -> cytra.Value fails { cytra.wire.Malformed } {
+    match r.byte(b)? {
+        0 => .Null
+        1 => .Int(r.i64(b)?)
+        2 => .Real(std.f64.from_bits(r.u64(b)?))
+        3 => .Text(r.str(b)?)
+        4 => .Blob(r.span(b)?.to_vec())
+        _ => fail cytra.wire.Malformed {}
+    }
+}
+pub fn put_values(mut b: std.bytes.Bytes, vs: Vec<cytra.Value>) {
+    b.push_u32_le(vs.len().to_u32())
+    for v in vs { put_value(mut b, v) }
+}
+pub fn get_values(mut r: cytra.wire.Reader, b: [u8]) -> Vec<cytra.Value> fails { cytra.wire.Malformed } {
+    let n = r.u32(b)?
+    let out: Vec<cytra.Value> = []
+    for _i in 0..n { out.push(get_value(mut r, b)?) }
+    out
+}
+pub fn put_rows(mut b: std.bytes.Bytes, r: cytra.Rows) {
+    cytra.wire.put_strs(mut b, r.columns)
+    b.push_u32_le(r.rows.len().to_u32())
+    for row in r.rows { put_values(mut b, row) }
+    b.push_u64_le(r.rows_written)
+    cytra.wire.put_i64(mut b, r.last_row_id)
+}
+pub fn get_rows(mut r: cytra.wire.Reader, b: [u8]) -> cytra.Rows fails { cytra.wire.Malformed } {
+    let columns = r.strs(b)?
+    let n = r.u32(b)?
+    let rows: Vec<Vec<cytra.Value>> = []
+    for _i in 0..n { rows.push(get_values(mut r, b)?) }
+    let rows_written = r.u64(b)?
+    let last_row_id = r.i64(b)?
+    cytra.Rows { columns, rows, rows_written, last_row_id }
+}
+pub fn put_message(mut b: std.bytes.Bytes, m: cytra.Message) {
+    match m {
+        .Text(s) => { b.push_byte(0); cytra.wire.put_str(mut b, s) }
+        .Binary(x) => { b.push_byte(1); cytra.wire.put_bytes(mut b, x.view_of()) }
+    }
+}
+pub fn get_message(mut r: cytra.wire.Reader, b: [u8]) -> cytra.Message fails { cytra.wire.Malformed } {
+    if r.bool(b)? { .Binary(r.bytes(b)?) } else { .Text(r.str(b)?) }
+}
+pub fn put_error(mut b: std.bytes.Bytes, e: cytra.Error) {
+    b.push_byte(match e.kind { .Other => 0, .StepFailed => 1, .WaitTimeout => 2, .FetchTimeout => 3, .Suspended => 4 })
+    cytra.wire.put_str(mut b, e.message)
+}
+pub fn get_error(mut r: cytra.wire.Reader, b: [u8]) -> cytra.Error fails { cytra.wire.Malformed } {
+    let kind: cytra.ErrorKind = match r.byte(b)? { 1 => .StepFailed, 2 => .WaitTimeout, 3 => .FetchTimeout, 4 => .Suspended, _ => .Other }
+    let message = r.str(b)?
+    cytra.Error { message, kind }
+}
+pub fn put_socket(mut b: std.bytes.Bytes, s: cytra.Socket) {
+    cytra.wire.put_str(mut b, s.id)
+    cytra.wire.put_strs(mut b, s.tags)
+    cytra.wire.put_opt_bytes(mut b, s.attachment)
+}
+pub fn get_socket(mut r: cytra.wire.Reader, b: [u8]) -> cytra.Socket fails { cytra.wire.Malformed } {
+    let id = r.str(b)?
+    let tags = r.strs(b)?
+    let attachment = r.opt_bytes(b)?
+    cytra.Socket { id, tags, attachment }
+}

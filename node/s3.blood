@@ -1,0 +1,212 @@
+/// The S3 client: requests signed with AWS Signature Version 4 over pooled keep-alive connections.
+/// Every method is safe to call from any thread.
+namespace cytra_node
+
+@derive(std.Show) pub enum S3Error {
+    /// A conditional write lost: the object exists, or is not the expected version.
+    Precondition
+    Status { status: u16, body: str }
+    Io(str)
+}
+
+pub struct S3 {
+    addr: std.sys.SocketAddr
+    host: str
+    bucket: str
+    zone: str
+    access: str
+    secret: str
+    idle: Mutex<Vec<web.Conn>>
+}
+
+pub struct Blob { body: std.bytes.Bytes, etag: str }
+pub enum PutIf { Always, Absent, Match(str) }
+
+const MAX_IDLE: u64 = 64
+
+/// `endpoint` is `http://host:port`; the bucket is addressed by path.
+pub fn S3.open(endpoint: str, bucket: str, zone: str, access: str, secret: str) -> S3 needs { std.sys.Dns } fails { S3Error } {
+    if !endpoint.starts_with("http://") { fail S3Error.Io("only http:// endpoints are supported, not $endpoint") }
+    let rest = endpoint[7..endpoint.len()].clone()
+    let host = rest.replace("/", "")
+    S3 {
+        addr: resolve(host)?, host, bucket: bucket.clone(), zone: zone.clone(),
+        access: access.clone(), secret: secret.clone(), idle: Mutex.new(Vec.new_linear<web.Conn>())
+    }
+}
+
+/// `host:port` or `host` (port 80), as a name or an address.
+pub fn resolve(host: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { S3Error } {
+    let colon = host.find(":") ?? host.len()
+    let port = if colon < host.len() { std.num.parse_u64(host[colon + 1..host.len()]) ?? 0 } else { 80 }
+    if port == 0 || port > 65535 { fail S3Error.Io("bad port in $host") }
+    let name = host[0..colon].clone()
+    let direct = try std.sys.SocketAddr.parse_ip(name, port.to_u16())
+    if direct is .Ok(a) { return a }
+    let ips = std.sys.Dns.resolve(name) catch { _ => fail S3Error.Io("cannot resolve $name") }
+    let addrs = std.sys.SocketAddr.from_dns(ips, port.to_u16()) catch { _ => fail S3Error.Io("cannot resolve $name") }
+    if addrs.len() == 0 { fail S3Error.Io("cannot resolve $name") }
+    addrs[0]
+}
+
+pub fn S3.close(move s: S3) needs { std.sys.Net } {
+    let S3 { addr, host, bucket, zone, access, secret, idle } = move s
+    let conns = Mutex.into_inner(move idle)
+    conns.drain_with({ move c => web.Conn.close(move c) })
+}
+
+fn hmac(key: [u8], data: str) -> [u8; 32] { std.crypto.hmac_sha256(key, data) }
+
+fn encode_path(key: str) -> str {
+    let out = ""
+    let first = true
+    for part in key.split("/") {
+        if !first { out.push("/") }
+        first = false
+        std.url.encode_component(mut out, part)
+    }
+    out
+}
+
+/// `YYYYMMDDTHHMMSSZ` for a Unix time.
+fn amz_date(secs: i64) -> str {
+    let (y, m, d) = civil(secs / 86400)
+    let r = secs % 86400
+    "$y${two(m)}${two(d)}T${two(r / 3600)}${two(r / 60 % 60)}${two(r % 60)}Z"
+}
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The date of a day number since 1970 (Howard Hinnant's algorithm).
+pub fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+fn S3.sign(s: S3, mut q: web.Request, path: str, query: str) needs { std.sys.Clock } {
+    let date = amz_date(std.sys.Clock.wall().ns / 1_000_000_000)
+    let day = date[0..8].clone()
+    let digest = web.hex(std.crypto.sha256(q.body.view_of()))
+    let signed = "host;x-amz-content-sha256;x-amz-date"
+    let canonical = "${q.method}\n$path\n$query\nhost:${s.host}\nx-amz-content-sha256:$digest\nx-amz-date:$date\n\n$signed\n$digest"
+    let scope = "$day/${s.zone}/s3/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$date\n$scope\n${web.hex(std.crypto.sha256(canonical))}"
+    let k = hmac("AWS4${s.secret}", day)
+    k = hmac(k, s.zone)
+    k = hmac(k, "s3")
+    k = hmac(k, "aws4_request")
+    q.push_header("x-amz-content-sha256", digest)
+    q.push_header("x-amz-date", date)
+    q.push_header("authorization", "AWS4-HMAC-SHA256 Credential=${s.access}/$scope,SignedHeaders=$signed,Signature=${web.hex(hmac(k, text))}")
+}
+
+/// Sends a request, once more on a new connection if a pooled one turned out to be closed.
+fn S3.send(s: S3, method: str, key: str, query: str, move body: std.bytes.Bytes, headers: Vec<web.Header>) -> web.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
+    let path = "/${s.bucket}" 
+    if key.len() > 0 { path.push("/"); path.push(encode_path(key)) }
+    let q = web.Request { method: method.clone(), url: if query.len() > 0 { "$path?$query" } else { path.clone() }, headers: headers.clone(), body }
+    s.sign(mut q, path, query)
+    let pooled = Mutex.with(s.idle, { mut v => if v.len() > 0 { (try v.pop_linear()).ok() } else { Option<web.Conn>.None } })
+    if move pooled is .Some(c) {
+        if s.exchange(move c, q) is .Ok(r) { return r }
+    }
+    let fd = std.sys.Net.connect(s.addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { std.sys.IoError { kind, .. } => fail S3Error.Io("connect: $kind") }
+    s.exchange(web.Conn.new(move fd), q)?
+}
+
+fn S3.exchange(s: S3, move conn: web.Conn, q: web.Request) -> Result<web.Response, S3Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let c = move conn
+    c.deadline_ns = std.sys.Clock.now() + 15_000_000_000
+    match try round_trip(mut c, s.host, q) {
+        .Ok(got) => {
+            let web.Received { msg, close } = move got
+            if close { web.Conn.close(move c) } else { s.put_back(move c) }
+            .Ok(msg)
+        }
+        .Err(e) => {
+            web.Conn.close(move c)
+            .Err(S3Error.Io("$e"))
+        }
+    }
+}
+
+fn round_trip(mut c: web.Conn, host: str, q: web.Request) -> web.Received<web.Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { web.Error } {
+    c.write_request(host, q)?
+    c.read_response(q.method == "HEAD")?
+}
+
+fn S3.put_back(s: S3, move c: web.Conn) needs { std.sys.Net } {
+    let full = Mutex.with(s.idle, { v => v.len() >= MAX_IDLE })
+    if full { web.Conn.close(move c) } else { Mutex.with(s.idle, { mut v => v.push_linear(move c) }) }
+}
+
+fn refused(r: web.Response) -> S3Error {
+    S3Error.Status { status: r.status, body: r.body.to_str() ?? "" }
+}
+
+pub fn S3.get(s: S3, key: str) -> Option<Blob> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
+    let r = s.send("GET", key, "", std.bytes.Bytes.new(), [])?
+    if r.status == 404 { return .None }
+    if r.status != 200 { fail refused(r) }
+    let etag = r.header("etag") ?? ""
+    let web.Response { status, headers, body } = move r
+    .Some(Blob { body, etag })
+}
+
+/// Writes an object and returns its new version. After an ambiguous failure a conditional write
+/// may answer `Precondition` for its own earlier attempt: the caller compares what is stored.
+pub fn S3.put(s: S3, key: str, move body: std.bytes.Bytes, cond: PutIf) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
+    let headers: Vec<web.Header> = match cond {
+        .Always => []
+        .Absent => [web.Header { name: "if-none-match", value: "*" }]
+        .Match(etag) => [web.Header { name: "if-match", value: etag.clone() }]
+    }
+    let r = s.send("PUT", key, "", move body, headers)?
+    if r.status == 412 || r.status == 409 || (r.status == 404 && cond is .Match(_)) { fail S3Error.Precondition }
+    if r.status != 200 { fail refused(r) }
+    r.header("etag") ?? ""
+}
+
+pub fn S3.delete(s: S3, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
+    let r = s.send("DELETE", key, "", std.bytes.Bytes.new(), [])?
+    if r.status != 204 && r.status != 200 && r.status != 404 { fail refused(r) }
+}
+
+/// Every key with the prefix, in order, up to `limit`.
+pub fn S3.list(s: S3, prefix: str, limit: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { S3Error } {
+    let out: Vec<str> = []
+    let token = ""
+    while out.len() < limit {
+        // The query is signed in its canonical form: sorted by name and fully encoded.
+        let q = ""
+        if token.len() > 0 { q.push("continuation-token="); std.url.encode_component(mut q, token); q.push("&") }
+        q.push("list-type=2&max-keys=${std.num.min(limit - out.len(), 1000)}&prefix=")
+        std.url.encode_component(mut q, prefix)
+        let r = s.send("GET", "", q, std.bytes.Bytes.new(), [])?
+        if r.status != 200 { fail refused(r) }
+        let text = r.body.to_str() catch { _ => fail S3Error.Io("listing is not utf-8") }
+        let at: u64 = 0
+        while tag(text, "Key", mut at) is .Some(k) { out.push(k) }
+        at = 0
+        match tag(text, "NextContinuationToken", mut at) {
+            .Some(t) => { token = t }
+            .None => break
+        }
+    }
+    out
+}
+
+/// The text of the next `<name>` element at or after `at`.
+fn tag(text: str, name: str, mut at: u64) -> Option<str> {
+    let open = "<$name>"
+    let a = text.find_from(open, at) catch { NotFound => return .None }
+    let b = text.find_from("</$name>", a) catch { NotFound => return .None }
+    at = b
+    let raw = text[a + open.len()..b].clone()
+    .Some(raw.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#34;", "\"").replace("&amp;", "&"))
+}

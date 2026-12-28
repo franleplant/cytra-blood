@@ -1,0 +1,14 @@
+{
+  "name": "assets-d1",
+  "main": "../../bin/assets_d1",
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "html_handling": "auto-trailing-slash",
+    "run_worker_first": false
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "main", "migrations_dir": "migrations" }
+  ]
+}

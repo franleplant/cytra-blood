@@ -1,0 +1,225 @@
+/// `local_s3`: a small S3-compatible server for running Cytra offline. Signatures are not checked,
+/// so keep it on loopback.
+///
+///   local_s3 --data DIR --listen 127.0.0.1:9000 --bucket NAME [--memory] [--delay-ms N] [--log]
+///
+/// `--memory` keeps objects in memory, `--delay-ms` answers later, as a distant bucket would, and
+/// `--log` prints every request.
+namespace local_s3
+
+pub linear struct Client { store: Shared<Store>, fd: std.os.Fd, delay_ms: i64, log: bool }
+
+fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+fn error_response(e: Error) -> web.Response {
+    let (status, code): (u16, str) = match e {
+        .NoBucket => (404, "NoSuchBucket")
+        .NoKey => (404, "NoSuchKey")
+        .Precondition => (412, "PreconditionFailed")
+        .BadRange => (416, "InvalidRange")
+        .Bad(_) => (400, "InvalidRequest")
+        .Io(_) => (500, "InternalError")
+    }
+    let r = web.Response.text(status, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>$code</Code><Message>${escape("$e")}</Message></Error>")
+    r.headers[0].value = "application/xml"
+    r
+}
+
+fn xml(body: str) -> web.Response {
+    let r = web.Response.text(200, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>$body")
+    r.headers[0].value = "application/xml"
+    r
+}
+
+fn list(s: Store, bucket: str, url: str) -> web.Response fails { Error } {
+    let prefix = web.query_of(url, "prefix") ?? ""
+    let delimiter = web.query_of(url, "delimiter") ?? ""
+    let after = web.query_of(url, "continuation-token") ?? (web.query_of(url, "start-after") ?? "")
+    let max = std.num.min(std.num.parse_u64(web.query_of(url, "max-keys") ?? "1000") ?? 1000, 1000)
+    let l = s.list(bucket, prefix, delimiter, after, max)?
+    let out = "<ListBucketResult><Name>${escape(bucket)}</Name><Prefix>${escape(prefix)}</Prefix><KeyCount>${l.keys.len() + l.prefixes.len()}</KeyCount><MaxKeys>$max</MaxKeys><IsTruncated>${l.next.is_some()}</IsTruncated>"
+    if l.next is .Some(n) { out.push("<NextContinuationToken>${escape(n)}</NextContinuationToken>") }
+    for entry in l.keys {
+        out.push("<Contents><Key>${escape(entry.0)}</Key><LastModified>${iso(entry.1.modified_ms)}</LastModified><ETag>${escape(entry.1.etag)}</ETag><Size>${entry.1.size}</Size><StorageClass>STANDARD</StorageClass></Contents>")
+    }
+    for p in l.prefixes { out.push("<CommonPrefixes><Prefix>${escape(p)}</Prefix></CommonPrefixes>") }
+    out.push("</ListBucketResult>")
+    xml(out)
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+struct Moment { year: i64, month: i64, day: i64, days: i64, time: str }
+
+/// Civil date from Unix time (Howard Hinnant's algorithm).
+fn moment(ms: i64) -> Moment {
+    let secs = ms / 1000
+    let days = secs / 86400
+    let rem = secs % 86400
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Moment {
+        year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: doy - (153 * mp + 2) / 5 + 1, days,
+        time: "${two(rem / 3600)}:${two(rem / 60 % 60)}:${two(rem % 60)}"
+    }
+}
+/// The form that listings use.
+fn iso(ms: i64) -> str {
+    let t = moment(ms)
+    "${t.year}-${two(t.month)}-${two(t.day)}T${t.time}.000Z"
+}
+/// The form that headers use.
+fn http_date(ms: i64) -> str {
+    let t = moment(ms)
+    // 1970-01-01 was a Thursday.
+    let day = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(t.days % 7).to_u64()]
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(t.month - 1).to_u64()]
+    "$day, ${two(t.day)} $month ${t.year} ${t.time} GMT"
+}
+
+/// `bytes=a-b`, `a-` or `-n` as a half-open range of `size` bytes.
+fn range_of(spec: str, size: u64) -> Option<(u64, u64)> fails { Error } {
+    if !spec.starts_with("bytes=") || spec.contains(",") { return .None }
+    let s = spec[6..spec.len()].clone()
+    let dash = s.find("-") catch { NotFound => return .None }
+    if dash == 0 {
+        let n = std.num.parse_u64(s[1..s.len()]) catch { _ => return .None }
+        if n == 0 || size == 0 { fail Error.BadRange }
+        return .Some((size - std.num.min(n, size), size))
+    }
+    let a = std.num.parse_u64(s[0..dash]) catch { _ => return .None }
+    let b = if dash + 1 < s.len() { std.num.parse_u64(s[dash + 1..s.len()]) catch { _ => return .None } } else { std.u64.MAX - 1 }
+    if a >= size { fail Error.BadRange }
+    if b < a { return .None }
+    .Some((a, std.num.min(b + 1, size)))
+}
+
+fn with_meta(mut r: web.Response, m: Meta) {
+    r.push_header("etag", m.etag)
+    r.push_header("last-modified", http_date(m.modified_ms))
+    r.push_header("accept-ranges", "bytes")
+}
+
+fn handle(s: Store, q: web.Request) -> (web.Response, u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let path = web.decode(web.path_of(q.url))
+    let rest = path[1..path.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let bucket = rest[0..slash].clone()
+    let key = if slash < rest.len() { rest[slash + 1..rest.len()].clone() } else { "" }
+    if key.len() == 0 {
+        return match q.method {
+            "GET" => (list(s, bucket, q.url)?, 0)
+            "PUT" => { s.create_bucket(bucket)?; (web.Response {}, 0) }
+            "HEAD" => { let _ = s.list(bucket, "", "", "", 1)?; (web.Response {}, 0) }
+            _ => fail Error.Bad("unsupported")
+        }
+    }
+    match q.method {
+        "PUT" => {
+            if q.header("x-amz-copy-source") is .Some(_) || q.url.contains("uploadId=") { fail Error.Bad("unsupported") }
+            let cond: Condition = if q.header("if-match") is .Some(e) {
+                .Match(e)
+            } else if (q.header("if-none-match") ?? "") == "*" {
+                .Absent
+            } else {
+                .Always
+            }
+            let m = s.put(bucket, key, q.body.view_of(), cond)?
+            let r = web.Response {}
+            r.push_header("etag", m.etag)
+            (r, 0)
+        }
+        "HEAD" => {
+            let m = s.head(bucket, key)?
+            let r = web.Response {}
+            with_meta(mut r, m)
+            (r, m.size)
+        }
+        "GET" => {
+            let Object { meta, body } = s.get(bucket, key)?
+            let r = web.Response {}
+            with_meta(mut r, meta)
+            if range_of(q.header("range") ?? "", meta.size)? is .Some((a, b)) {
+                r.status = 206
+                r.push_header("content-range", "bytes $a-${b - 1}/${meta.size}")
+                r.body.push_bytes(body.view_of()[a..b])
+            } else {
+                r.body = body
+            }
+            (r, 0)
+        }
+        "DELETE" => {
+            s.delete(bucket, key)?
+            (web.Response { status: 204 }, 0)
+        }
+        _ => fail Error.Bad("unsupported")
+    }
+}
+
+/// `delay_ms` stands for the distance to a real object store.
+fn serve_conn(s: Store, mut c: web.Conn, delay_ms: i64, log: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { web.Error } {
+    while true {
+        let got = c.read_request() catch { web.Error.Closed => return, _ => ? }
+        if log { std.sys.Stdio.eprintln("${got.msg.method} ${got.msg.url} ${got.msg.body.len()}") }
+        if delay_ms > 0 {
+            let never = std.sync.Semaphore.new(0)
+            let _ = never.acquire_timeout(1, std.time.Duration { ns: delay_ms * 1_000_000 })
+        }
+        let (r, length) = handle(s, got.msg) catch { e => (error_response(e), 0u64) }
+        c.write_response(r, got.msg.method == "HEAD", length, got.close)?
+        if got.close { return }
+    }
+}
+
+fn client_main(move a: Client) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let Client { store, fd, delay_ms, log } = move a
+    let c = web.Conn.new(move fd)
+    Shared.with(store, { s => serve_conn(s, mut c, delay_ms, log) ?? () })
+    web.Conn.close(move c)
+    Shared.release_with(move store, { move s => Store.close(move s) })
+}
+
+fn flag(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    fallback.clone()
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, Error } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let data = flag("--data", ".local-s3")
+        let listen = flag("--listen", "127.0.0.1:9000")
+        let opened = Store.open(data, std.os.args().contains("--memory"))?
+        let bucket = flag("--bucket", "")
+        let delay_ms = std.num.parse_i64(flag("--delay-ms", "0")) ?? 0
+        if bucket.len() > 0 { opened.create_bucket(bucket) catch { e => std.sys.Stdio.eprintln("bucket: $e") } }
+        let log = std.os.args().contains("--log")
+        let store = Shared.new(move opened)
+        defer Shared.release_with(move store, { move s => Store.close(move s) })
+        let l = std.sys.Net.listen(std.sys.SocketAddr.parse(listen)?, std.sys.ListenOptions { backlog: 1024 })?
+        defer std.sys.Net.close_quiet(move l)
+        std.sys.Stdio.eprintln("local_s3 serving $data on http://$listen")
+        let threads = Vec.new_linear<std.sys.Thread<()>>()
+        defer threads.drain_with({ move t => std.sys.Thread.join(move t) })
+        while true {
+            let fd = std.sys.Net.accept(l)?
+            web.reap(mut threads)
+            match move std.sys.Thread.spawn(Client { store: store.share(), fd: move fd, delay_ms, log }, web.conn_thread(), { move a => client_main(move a) }) {
+                .Ok(t) => threads.push_linear(move t)
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    let Client { store: again, fd: unused, delay_ms: _, log: _ } = move arg
+                    std.sys.Net.close_quiet(move unused)
+                    Shared.release_with(move again, { move s => Store.close(move s) })
+                }
+            }
+        }
+    }
+}

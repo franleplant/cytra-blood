@@ -1,0 +1,231 @@
+/// The application process. It runs the actors, so a crash or an endless loop in one takes down
+/// that process and not the node: the node starts another, and every database is intact because
+/// the node holds the transactions.
+namespace cytra_node
+
+pub linear struct Guest {
+    /// Counts the processes started. A lane of an older one is not used again.
+    generation: u64
+    program: str
+    child: Vec<std.sys.IoChild>
+    /// Every process connects here. Opened once, by the main thread.
+    listener: std.os.Fd
+    /// The listener's path.
+    path: str
+    control: Vec<std.os.Fd>
+    idle: Vec<cytra.Link>
+}
+
+pub fn Guest.new(move listener: std.os.Fd, path: str) -> Guest {
+    Guest {
+        generation: 0, program: "", child: Vec.new_linear<std.sys.IoChild>(), listener: move listener, path: path.clone(),
+        control: Vec.new_linear<std.os.Fd>(), idle: Vec.new_linear<cytra.Link>()
+    }
+}
+
+/// Stops the process, if one runs. Its lanes report the end to the events they were running.
+pub fn Guest.stop(mut g: Guest) needs { std.sys.Net, std.sys.Process } {
+    let child = std.mem.replace(mut g.child, Vec.new_linear<std.sys.IoChild>())
+    child.drain_with({ move c => std.sys.IoChild.abort(move c) })
+    let control = std.mem.replace(mut g.control, Vec.new_linear<std.os.Fd>())
+    control.drain_with({ move f => std.sys.Net.close_quiet(move f) })
+    let idle = std.mem.replace(mut g.idle, Vec.new_linear<cytra.Link>())
+    idle.drain_with({ move l => cytra.Link.close(move l) })
+    g.generation += 1
+}
+
+fn guest_error(e: std.sys.IoError) -> Fail { unavailable("application process: $e") }
+
+pub fn Guest.close(move g: Guest) needs { std.sys.Net, std.sys.Process } {
+    let all = move g
+    all.stop()
+    let Guest { generation: _, program: _, child, listener, path: _, control, idle } = move all
+    child.drain_with({ move c => std.sys.IoChild.abort(move c) })
+    control.drain_with({ move f => std.sys.Net.close_quiet(move f) })
+    idle.drain_with({ move l => cytra.Link.close(move l) })
+    std.sys.Net.close_quiet(move listener)
+}
+
+fn Guest.start(mut g: Guest) needs { std.sys.Net, std.sys.Process } fails { Fail } {
+    g.stop()
+    if g.program == "" { fail unavailable("nothing is deployed") }
+    // Connections of a process that is gone.
+    while true {
+        match move (try std.sys.Net.accept(g.listener)) { .Ok(fd) => std.sys.Net.close_quiet(move fd), .Err(_) => break }
+    }
+    let cmd = std.sys.command(g.program)
+    cmd.args.push(g.path.clone())
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    g.child.push_linear(std.sys.spawn_io(cmd, options) catch { e => fail guest_error(e) })
+    g.control.push_linear(g.accept()?)
+}
+
+/// The next connection from the process, unless it died or takes longer than 10 s.
+fn Guest.accept(mut g: Guest) -> std.os.Fd needs { std.sys.Net, std.sys.Process } fails { Fail } {
+    for i in 0..40_000 {
+        match move (try std.sys.Net.accept(g.listener)) {
+            .Ok(fd) => {
+                std.sys.Net.set_nonblocking(fd, false) ?? ()
+                return move fd
+            }
+            .Err(e) => if !(e.kind is .WouldBlock) { fail guest_error(e) }
+        }
+        if i % 256 == 255 && (g.child[0].try_wait() ?? .None) is .Some(_) { fail unavailable("the application process exited at start") }
+        let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.Duration { ns: 250_000 })
+    }
+    fail unavailable("the application process does not answer")
+}
+
+linear struct Lane { link: cytra.Link, generation: u64 }
+
+fn Node.take_lane(n: Node) -> Lane needs { std.sys.Net, std.sys.Process } fails { Fail } {
+    Mutex.with(n.guest, { mut g => g.lane()? })
+}
+
+fn Guest.lane(mut g: Guest) -> Lane needs { std.sys.Net, std.sys.Process } fails { Fail } {
+    if g.control.len() == 0 { g.start()? }
+    if g.idle.len() > 0 {
+        let link = g.idle.pop_linear() catch { _ => fail unavailable("no lane") }
+        return Lane { link: move link, generation: g.generation }
+    }
+    if (try std.sys.Net.send(g.control[0], "+")) is .Err(_) {
+        g.start()?
+        std.sys.Net.send(g.control[0], "+") catch { e => fail guest_error(e) }
+    }
+    match move (try g.accept()) {
+        .Ok(fd) => Lane { link: cytra.Link.new(move fd), generation: g.generation }
+        .Err(e) => {
+            g.stop()
+            fail e
+        }
+    }
+}
+
+fn Node.return_lane(n: Node, move lane: Lane) needs { std.sys.Net } {
+    let Lane { link, generation } = move lane
+    let current = Mutex.with(n.guest, { g => g.generation == generation })
+    // The process may be replaced right here; its lanes then fail on first use and are retried.
+    if current { Mutex.with(n.guest, { mut g => g.idle.push_linear(move link) }) } else { cytra.Link.close(move link) }
+}
+
+/// A lane broke: the process is gone. The first event to notice clears it away.
+fn Node.guest_died(n: Node, generation: u64) needs { std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let first = Mutex.with(n.guest, { mut g =>
+        if g.generation == generation { g.stop(); true } else { false }
+    })
+    if first { log("the application process ended; starting another") }
+}
+
+/// What a running event may touch.
+pub struct Ctx {
+    /// The cell the event runs on, or empty for the stateless entry point.
+    key: str = ""
+    slot: Option<u64> = .None
+    /// The cells that wait for this event, itself included.
+    chain: Vec<str> = []
+    /// Set once the event accepted the WebSocket it was asked to upgrade.
+    accepted: bool = false
+    /// A workflow stopped at a step; what its handler answers then does not count.
+    suspended: bool = false
+    /// The run of a workflow instance.
+    run_id: u64 = 0
+    step: StepPlan = StepPlan {}
+}
+pub struct StepPlan { name: str = "", limit: u64 = 0, delay_ms: u64 = 0, backoff: u8 = 0 }
+
+/// Runs one event in the application process and answers its host calls.
+pub fn Node.run_app(n: Node, mut ctx: Ctx, code: u8, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    // An idle lane may belong to a process that has just died. Nothing ran then, so try again.
+    for _attempt in 0..3 {
+        let lane = n.take_lane()?
+        let id = n.ids.fetch_add(1, .Relaxed)
+        let until = now_ms() + n.options.event_timeout_ms
+        Mutex.with(n.running, { mut m => m.insert(id, until) })
+        let sent = (try lane.link.write(code, body)) is .Ok(_)
+        let r = if sent { n.converse(mut ctx, lane.link, body) } else { Conversation.Broken { started: false } }
+        Mutex.with(n.running, { mut m => { let _ = m.remove(id) } })
+        match r {
+            .Answered(b) => { n.return_lane(move lane); return b }
+            .Failed(e) => { n.return_lane(move lane); fail e }
+            .Broken { started } => {
+                let Lane { link, generation } = move lane
+                cytra.Link.close(move link)
+                n.guest_died(generation)
+                if started { fail failed(CRASHED) }
+            }
+        }
+    }
+    fail unavailable("the application process keeps stopping")
+}
+pub const CRASHED: str = "the application process stopped while it handled the event"
+
+enum Conversation { Answered(std.bytes.Bytes), Failed(Fail), Broken { started: bool } }
+
+fn Node.converse(n: Node, mut ctx: Ctx, link: cytra.Link, event: [u8]) -> Conversation needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    // The first failure of a call that is not answered fails the event at its end.
+    let broken: Option<Fail> = .None
+    let started = false
+    while true {
+        // A process that ended before it read the event closes the lane without a word.
+        let (code, args) = link.read() catch { cytra.Error { .. } => return .Broken { started } }
+        started = true
+        if code == cytra.op.DONE_OK {
+            return match broken { .Some(e) => .Failed(e.clone()), .None => .Answered(args) }
+        }
+        if code == cytra.op.DONE_ERR {
+            if broken is .Some(e) { return .Failed(e.clone()) }
+            let r = cytra.wire.Reader {}
+            let e = cytra.codec.get_error(mut r, args.view_of()) ?? cytra.error("the application failed")
+            return .Failed(Fail { status: 500, message: e.message, kind: e.kind })
+        }
+        let answer = if broken is .Some(e) { Result<std.bytes.Bytes, Fail>.Err(e.clone()) } else { try n.host_call(mut ctx, code, args.view_of(), event) }
+        if cytra.op.is_oneway(code) {
+            if answer is .Err(e) && broken is .None { broken = .Some(e.clone()) }
+        } else {
+            let sent = match answer {
+                .Ok(b) => try link.write(cytra.op.REPLY_OK, b.view_of())
+                .Err(e) => {
+                    let b = std.bytes.Bytes.new()
+                    cytra.codec.put_error(mut b, cytra.Error { message: e.message.clone(), kind: e.kind })
+                    try link.write(cytra.op.REPLY_ERR, b.view_of())
+                }
+            }
+            if sent is .Err(_) { return .Broken { started: true } }
+        }
+    }
+    .Broken { started }
+}
+
+/// Tells the application to forget an actor that left memory.
+pub fn Node.drop_instance(n: Node, key: str, activation: u64) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let (class, name) = actor_of(key)
+    let running = Mutex.with(n.guest, { g => g.control.len() > 0 })
+    if class == "" || !running { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(activation)
+    cytra.wire.put_str(mut b, class)
+    cytra.wire.put_str(mut b, name)
+    match move (try n.take_lane()) {
+        .Ok(lane) => {
+            lane.link.write(cytra.op.EV_DROP, b.view_of()) ?? ()
+            n.return_lane(move lane)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Kills the application process when an event has run past its time.
+pub fn Node.watch_events(n: Node) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let now = now_ms()
+    let late = Mutex.with(n.running, { m =>
+        let any = false
+        m.for_each { id, until => if until < now { any = true } }
+        any
+    })
+    if late {
+        log("an event ran longer than ${n.options.event_timeout_ms} ms: stopping the application process")
+        Mutex.with(n.running, { mut m => m.clear() })
+        let generation = Mutex.with(n.guest, { g => g.generation })
+        n.guest_died(generation)
+    }
+}

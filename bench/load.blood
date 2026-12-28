@@ -1,0 +1,131 @@
+/// A closed-loop load generator: every client sends its next request when the last is answered.
+namespace bench
+
+pub struct Plan {
+    /// Clients spread over these ports; one whose node stops answering moves to the next.
+    ports: Vec<u16>
+    method: str = "POST"
+    /// `{k}` becomes a number below `keys`, `{u}` something that is never used twice.
+    url: str
+    body: str = ""
+    clients: u64 = 16
+    keys: u64 = 1
+    /// Runs this long, or until each client has sent `each` requests.
+    ms: u64 = 0
+    each: u64 = 0
+    /// Each client pauses this long after an answer.
+    gap_ms: i64 = 0
+}
+
+pub struct Outcome {
+    /// Per key: answered with success, and requests whose effect is unknown.
+    acked: Vec<u64>
+    unknown: Vec<u64>
+    refused: u64 = 0
+    /// Every answered request's latency in nanoseconds, sorted.
+    latency: Vec<u64> = []
+    elapsed_ns: u64 = 0
+}
+
+pub fn Outcome.total(o: Outcome) -> u64 { let n: u64 = 0; for a in o.acked { n += a }; n }
+pub fn Outcome.rate(o: Outcome) -> u64 { if o.elapsed_ns == 0 { 0 } else { o.total() * 1_000_000_000 / o.elapsed_ns } }
+/// The latency that `per_mille` of the requests stayed under, in microseconds.
+pub fn Outcome.latency_us(o: Outcome, per_mille: u64) -> u64 {
+    if o.latency.len() == 0 { return 0 }
+    o.latency[std.num.min(o.latency.len() * per_mille / 1000, o.latency.len() - 1)] / 1000
+}
+
+struct Job { plan: Plan, index: u64, until_ns: u64 }
+
+fn next_random(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+fn client(move j: Job) -> Outcome needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let p = j.plan.clone()
+    let out = Outcome { acked: [], unknown: [] }
+    for _i in 0..p.keys { out.acked.push(0); out.unknown.push(0) }
+    let conn = Vec.new_linear<web.Conn>()
+    let at = j.index % p.ports.len()
+    let seed: u64 = 88_172_645_463_325_252 + j.index * 7919
+    let sent: u64 = 0
+    while (p.each == 0 || sent < p.each) && (j.until_ns == 0 || std.sys.Clock.now() < j.until_ns) {
+        let key = next_random(mut seed) % p.keys
+        let url = p.url.replace("{k}", "$key").replace("{u}", "${j.index}-$sent")
+        let port = p.ports[at]
+        if conn.len() == 0 {
+            match move (try connect(port)) {
+                .Ok(fd) => conn.push_linear(web.Conn.new(move fd))
+                .Err(_) => { at = (at + 1) % p.ports.len(); pause(20); continue }
+            }
+        }
+        sent += 1
+        let started = std.sys.Clock.now()
+        conn[0].deadline_ns = started + 60_000_000_000
+        let status = one(mut conn[0], port, request(p.method, url, p.body.replace("{u}", "${j.index}-$sent")))
+        if status >= 200 && status < 300 {
+            out.acked[key] += 1
+            out.latency.push(std.sys.Clock.now() - started)
+        } else if status == 0 || status >= 500 {
+            out.unknown[key] += 1
+            if status == 0 { at = (at + 1) % p.ports.len() } else { pause(20) }
+        } else {
+            out.refused += 1
+        }
+        if status == 0 { hang_up(mut conn) }
+        if p.gap_ms > 0 { pause(p.gap_ms) }
+    }
+    hang_up(mut conn)
+    conn.drain_with({ move c => web.Conn.close(move c) })
+    out
+}
+
+fn hang_up(mut conn: Vec<web.Conn>) needs { std.sys.Net } {
+    std.mem.replace(mut conn, Vec.new_linear<web.Conn>()).drain_with({ move c => web.Conn.close(move c) })
+}
+
+fn one(mut c: web.Conn, port: u16, q: web.Request) -> u16 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    try {
+        c.write_request("127.0.0.1:$port", q)?
+        c.read_response(q.method == "HEAD")?.msg.status
+    } catch { _ => 0u16 }
+}
+
+/// Load that runs while the caller does something else.
+pub struct Load { threads: Vec<std.sys.Thread<Outcome>>, keys: u64, started_ns: u64 }
+
+pub fn Load.start(p: Plan) -> Load needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Threads } {
+    let started_ns = std.sys.Clock.now()
+    let threads = Vec.new_linear<std.sys.Thread<Outcome>>()
+    for index in 0..p.clients {
+        let job = Job { plan: p.clone(), index, until_ns: if p.ms == 0 { 0 } else { started_ns + p.ms * 1_000_000 } }
+        match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { stack_bytes: .Some(1_048_576) }, { move x => client(move x) }) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, error } = move e; let _ = move arg }
+        }
+    }
+    Load { threads: move threads, keys: p.keys, started_ns }
+}
+
+pub fn Load.finish(move l: Load) -> Outcome needs { std.sys.Clock } {
+    let Load { threads, keys, started_ns } = move l
+    let sum = Outcome { acked: [], unknown: [] }
+    for _i in 0..keys { sum.acked.push(0); sum.unknown.push(0) }
+    threads.drain_with({ move t =>
+        let one = std.sys.Thread.join(move t)
+        for k in 0..keys { sum.acked[k] += one.acked[k]; sum.unknown[k] += one.unknown[k] }
+        sum.refused += one.refused
+        for x in one.latency { sum.latency.push(x) }
+    })
+    sum.elapsed_ns = std.sys.Clock.now() - started_ns
+    sum.latency.sort()
+    sum
+}
+
+pub fn run(p: Plan) -> Outcome needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Threads } {
+    let l = Load.start(p)
+    Load.finish(move l)
+}

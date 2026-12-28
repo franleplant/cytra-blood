@@ -1,0 +1,308 @@
+/// The current actor's database, its key/value table and its alarm. Every event is one
+/// transaction: it commits when the handler returns and rolls back when it fails. A call that
+/// leaves the actor (another actor, KV, HTTP, ...) first commits what was written so far.
+namespace cytra.storage
+
+pub fn sql(query: str, params: Vec<cytra.Value>) -> cytra.Rows needs { cytra.Host } fails { cytra.Error } {
+    let b = cytra.args.one(query)
+    cytra.codec.put_values(mut b, params)
+    let out = cytra.Host.call(cytra.op.SQL, b)?
+    let r = cytra.wire.Reader {}
+    cytra.codec.get_rows(mut r, out.view_of()) catch { _ => fail cytra.args.bad() }
+}
+pub fn get(key: str) -> Option<std.bytes.Bytes> needs { cytra.Host } fails { cytra.Error } {
+    cytra.args.optional(cytra.Host.call(cytra.op.GET, cytra.args.one(key))?)?
+}
+pub fn put(key: str, value: [u8]) needs { cytra.Host } fails { cytra.Error } {
+    let b = cytra.args.one(key)
+    cytra.wire.put_bytes(mut b, value)
+    let _ = cytra.Host.call(cytra.op.PUT, b)?
+}
+pub fn delete(key: str) -> bool needs { cytra.Host } fails { cytra.Error } {
+    let out = cytra.Host.call(cytra.op.DELETE, cytra.args.one(key))?
+    out.len() > 0 && out.view_of()[0] != 0
+}
+pub fn list(prefix: str, limit: u64) -> Vec<(str, std.bytes.Bytes)> needs { cytra.Host } fails { cytra.Error } {
+    let b = cytra.args.one(prefix)
+    b.push_u64_le(limit)
+    cytra.args.pairs(cytra.Host.call(cytra.op.LIST, b)?) catch { _ => fail cytra.args.bad() }
+}
+pub fn get_json<T: std.Json>(key: str) -> Option<T> needs { cytra.Host } fails { cytra.Error } {
+    match get(key)? {
+        .Some(b) => .Some(cytra.decode<T>(b.view_of())?)
+        .None => .None
+    }
+}
+pub fn put_json<T: std.Json>(key: str, value: T) needs { cytra.Host } fails { cytra.Error } {
+    put(key, cytra.encode<T>(value).view_of())?
+}
+/// One alarm per actor, in Unix milliseconds. Setting it replaces the previous one.
+pub fn set_alarm(at_ms: i64) needs { cytra.Host } fails { cytra.Error } {
+    let b = std.bytes.Bytes.new()
+    cytra.wire.put_i64(mut b, at_ms)
+    let _ = cytra.Host.call(cytra.op.SET_ALARM, b)?
+}
+pub fn get_alarm() -> Option<i64> needs { cytra.Host } fails { cytra.Error } {
+    let out = cytra.Host.call(cytra.op.GET_ALARM, std.bytes.Bytes.new())?
+    if out.len() == 0 { return .None }
+    let r = cytra.wire.Reader {}
+    .Some(r.i64(out.view_of()) catch { _ => fail cytra.args.bad() })
+}
+pub fn delete_alarm() needs { cytra.Host } fails { cytra.Error } {
+    let _ = cytra.Host.call(cytra.op.DELETE_ALARM, std.bytes.Bytes.new())?
+}
+
+namespace cytra.args
+
+pub fn bad() -> cytra.Error { cytra.error("the node sent a malformed answer") }
+pub fn one(a: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(a.len() + 16)
+    cytra.wire.put_str(mut b, a)
+    b
+}
+pub fn two(a: str, c: str) -> std.bytes.Bytes {
+    let b = one(a)
+    cytra.wire.put_str(mut b, c)
+    b
+}
+pub fn optional(b: std.bytes.Bytes) -> Option<std.bytes.Bytes> fails { cytra.Error } {
+    let r = cytra.wire.Reader {}
+    r.opt_bytes(b.view_of()) catch { _ => fail bad() }
+}
+pub fn strings(b: std.bytes.Bytes) -> Vec<str> fails { cytra.Error } {
+    let r = cytra.wire.Reader {}
+    r.strs(b.view_of()) catch { _ => fail bad() }
+}
+pub fn pairs(b: std.bytes.Bytes) -> Vec<(str, std.bytes.Bytes)> fails { cytra.wire.Malformed } {
+    let r = cytra.wire.Reader {}
+    let n = r.u32(b.view_of())?
+    let out: Vec<(str, std.bytes.Bytes)> = []
+    for _i in 0..n {
+        let k = r.str(b.view_of())?
+        let v = r.bytes(b.view_of())?
+        out.push((k, v))
+    }
+    out
+}
+
+namespace cytra
+
+/// A handle to an actor, wherever in the fleet it lives. Making one does no I/O.
+pub struct ActorRef { id: ActorId }
+pub fn actor(class: str, name: str) -> ActorRef { ActorRef { id: ActorId { class: class.clone(), name: name.clone() } } }
+pub fn ActorRef.fetch(a: ActorRef, req: Request) -> Response needs { Host } fails { Error } {
+    let b = cytra.args.two(a.id.class, a.id.name)
+    cytra.codec.put_request(mut b, req)
+    response(Host.call(cytra.op.ACTOR_FETCH, b)?)?
+}
+fn response(out: std.bytes.Bytes) -> Response fails { Error } {
+    let r = cytra.wire.Reader {}
+    cytra.codec.get_response(mut r, out.view_of()) catch { _ => fail cytra.args.bad() }
+}
+pub fn ActorRef.call(a: ActorRef, method: str, payload: [u8]) -> std.bytes.Bytes needs { Host } fails { Error } {
+    let b = cytra.args.two(a.id.class, a.id.name)
+    cytra.wire.put_str(mut b, method)
+    cytra.wire.put_bytes(mut b, payload)
+    Host.call(cytra.op.ACTOR_CALL, b)?
+}
+pub fn ActorRef.call_json<A: std.Json, R: std.Json>(a: ActorRef, method: str, arg: A) -> R needs { Host } fails { Error } {
+    decode<R>(a.call(method, encode<A>(arg).view_of())?.view_of())?
+}
+
+/// A variable from the deployment config.
+pub fn env(name: str) -> Option<str> needs { Host } fails { Error } {
+    match cytra.args.optional(Host.call(cytra.op.VAR, cytra.args.one(name))?)? {
+        .Some(b) => .Some(text_of(b.view_of())?)
+        .None => .None
+    }
+}
+pub fn now_ms() -> i64 needs { Host } { Host.now_ms() }
+pub fn log(message: str) needs { Host } fails { Error } { let _ = Host.call(cytra.op.LOG, cytra.args.one(message))? }
+
+/// An outbound HTTP request; `req.url` is absolute. `timeout_ms` covers the whole response.
+pub fn fetch(req: Request, timeout_ms: Option<u64> = .None) -> Response needs { Host } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(timeout_ms ?? 0)
+    cytra.codec.put_request(mut b, req)
+    response(Host.call(cytra.op.HTTP, b)?)?
+}
+
+/// A KV namespace binding.
+pub struct Kv { binding: str }
+pub fn kv(binding: str) -> Kv { Kv { binding: binding.clone() } }
+pub fn Kv.get(k: Kv, key: str) -> Option<std.bytes.Bytes> needs { Host } fails { Error } {
+    cytra.args.optional(Host.call(cytra.op.KV_GET, cytra.args.two(k.binding, key))?)?
+}
+pub fn Kv.put(k: Kv, key: str, value: [u8]) needs { Host } fails { Error } {
+    let b = cytra.args.two(k.binding, key)
+    cytra.wire.put_bytes(mut b, value)
+    let _ = Host.call(cytra.op.KV_PUT, b)?
+}
+pub fn Kv.delete(k: Kv, key: str) needs { Host } fails { Error } {
+    let _ = Host.call(cytra.op.KV_DELETE, cytra.args.two(k.binding, key))?
+}
+pub fn Kv.list(k: Kv, prefix: str, limit: u64) -> Vec<str> needs { Host } fails { Error } {
+    let b = cytra.args.two(k.binding, prefix)
+    b.push_u64_le(limit)
+    cytra.args.strings(Host.call(cytra.op.KV_LIST, b)?)?
+}
+
+/// An R2-style bucket binding.
+pub struct Bucket { binding: str }
+pub fn bucket(binding: str) -> Bucket { Bucket { binding: binding.clone() } }
+pub fn Bucket.get(k: Bucket, key: str) -> Option<std.bytes.Bytes> needs { Host } fails { Error } {
+    cytra.args.optional(Host.call(cytra.op.R2_GET, cytra.args.two(k.binding, key))?)?
+}
+pub fn Bucket.put(k: Bucket, key: str, value: [u8]) needs { Host } fails { Error } {
+    let b = cytra.args.two(k.binding, key)
+    cytra.wire.put_bytes(mut b, value)
+    let _ = Host.call(cytra.op.R2_PUT, b)?
+}
+pub fn Bucket.delete(k: Bucket, key: str) needs { Host } fails { Error } {
+    let _ = Host.call(cytra.op.R2_DELETE, cytra.args.two(k.binding, key))?
+}
+pub fn Bucket.list(k: Bucket, prefix: str, limit: u64) -> Vec<str> needs { Host } fails { Error } {
+    let b = cytra.args.two(k.binding, prefix)
+    b.push_u64_le(limit)
+    cytra.args.strings(Host.call(cytra.op.R2_LIST, b)?)?
+}
+
+/// Serves a request from the deployment's static assets.
+pub fn assets_fetch(binding: str, req: Request) -> Response needs { Host } fails { Error } {
+    let b = cytra.args.one(binding)
+    cytra.codec.put_request(mut b, req)
+    response(Host.call(cytra.op.ASSETS, b)?)?
+}
+
+/// A D1 database binding.
+pub struct D1 { binding: str }
+pub struct Statement { sql: str, params: Vec<Value> = [] }
+pub fn d1(binding: str) -> D1 { D1 { binding: binding.clone() } }
+/// Runs the statements in one transaction: every result, or an error and nothing written.
+pub fn D1.batch(d: D1, statements: Vec<Statement>) -> Vec<Rows> needs { Host } fails { Error } {
+    let b = cytra.args.one(d.binding)
+    b.push_u32_le(statements.len().to_u32())
+    for s in statements {
+        cytra.wire.put_str(mut b, s.sql)
+        cytra.codec.put_values(mut b, s.params)
+    }
+    let out = Host.call(cytra.op.D1_BATCH, b)?
+    let r = cytra.wire.Reader {}
+    let results: Vec<Rows> = []
+    for _i in 0..statements.len() {
+        results.push(cytra.codec.get_rows(mut r, out.view_of()) catch { _ => fail cytra.args.bad() })
+    }
+    results
+}
+pub fn D1.query(d: D1, sql: str, params: Vec<Value>) -> Rows needs { Host } fails { Error } {
+    let results = d.batch([Statement { sql: sql.clone(), params: params.clone() }])?
+    results.swap_remove(0) catch { _ => fail cytra.args.bad() }
+}
+/// Runs one or more statements without parameters and returns how many there were.
+pub fn D1.exec(d: D1, sql: str) -> u64 needs { Host } fails { Error } {
+    let out = Host.call(cytra.op.D1_EXEC, cytra.args.two(d.binding, sql))?
+    let r = cytra.wire.Reader {}
+    r.u64(out.view_of()) catch { _ => fail cytra.args.bad() }
+}
+
+/// A queue producer binding.
+pub struct Queue { binding: str }
+pub fn queue(binding: str) -> Queue { Queue { binding: binding.clone() } }
+/// Returns once the messages are durable. `delay_s` holds them back.
+pub fn Queue.send(q: Queue, bodies: Vec<std.bytes.Bytes>, delay_s: Option<u64> = .None) needs { Host } fails { Error } {
+    let b = cytra.args.one(q.binding)
+    b.push_u64_le(delay_s ?? std.u64.MAX)
+    b.push_u32_le(bodies.len().to_u32())
+    for x in bodies { cytra.wire.put_bytes(mut b, x.view_of()) }
+    let _ = Host.call(cytra.op.QUEUE_SEND, b)?
+}
+
+/// A workflow binding.
+pub struct Workflow { binding: str }
+pub fn workflow(binding: str) -> Workflow { Workflow { binding: binding.clone() } }
+/// Creates an instance (with a random id when `id` is empty) and returns its id. Fails when the
+/// id is taken.
+pub fn Workflow.create(w: Workflow, id: str, params: [u8]) -> str needs { Host } fails { Error } {
+    let b = cytra.args.two(w.binding, id)
+    cytra.wire.put_bytes(mut b, params)
+    text_of(Host.call(cytra.op.WF_CREATE, b)?.view_of())?
+}
+/// The instance's state, or `None` when there is no such instance.
+pub fn Workflow.status(w: Workflow, id: str) -> Option<InstanceInfo> needs { Host } fails { Error } {
+    let out = Host.call(cytra.op.WF_STATUS, cytra.args.two(w.binding, id))?
+    if out.len() == 0 { return .None }
+    let r = cytra.wire.Reader {}
+    try {
+        let status = r.str(out.view_of())?
+        let output = if r.bool(out.view_of())? { Option.Some(r.str(out.view_of())?) } else { Option<str>.None }
+        let error = if r.bool(out.view_of())? { Option.Some(r.str(out.view_of())?) } else { Option<str>.None }
+        .Some(InstanceInfo { status, output, error })
+    } catch { _ => fail cytra.args.bad() }
+}
+fn Workflow.control(w: Workflow, id: str, action: str) needs { Host } fails { Error } {
+    let b = cytra.args.two(w.binding, id)
+    cytra.wire.put_str(mut b, action)
+    let _ = Host.call(cytra.op.WF_CONTROL, b)?
+}
+pub fn Workflow.pause(w: Workflow, id: str) needs { Host } fails { Error } { w.control(id, "pause")? }
+pub fn Workflow.resume(w: Workflow, id: str) needs { Host } fails { Error } { w.control(id, "resume")? }
+pub fn Workflow.terminate(w: Workflow, id: str) needs { Host } fails { Error } { w.control(id, "terminate")? }
+/// Delivers an event to an instance; `payload` is JSON. It is kept until a wait consumes it.
+pub fn Workflow.send_event(w: Workflow, id: str, event_type: str, payload: [u8]) needs { Host } fails { Error } {
+    let b = cytra.args.two(w.binding, id)
+    cytra.wire.put_str(mut b, event_type)
+    cytra.wire.put_bytes(mut b, payload)
+    let _ = Host.call(cytra.op.WF_EVENT, b)?
+}
+
+/// Hibernatable WebSockets: the node that received the upgrade holds the connection, and the
+/// actor's database holds its tags and attachment, so the actor may leave memory meanwhile. Sends
+/// leave only after the event's writes are durable, and are dropped when the event fails.
+namespace cytra.websocket
+
+/// Accepts the upgrade this fetch event is handling; answer it with status 101.
+pub fn accept(tags: Vec<str>, attachment: Option<std.bytes.Bytes>) -> str needs { cytra.Host } fails { cytra.Error } {
+    let b = std.bytes.Bytes.new()
+    cytra.wire.put_strs(mut b, tags)
+    cytra.wire.put_opt_bytes(mut b, attachment)
+    cytra.text_of(cytra.Host.call(cytra.op.WS_ACCEPT, b)?.view_of())?
+}
+pub fn send(id: str, m: cytra.Message) needs { cytra.Host } fails { cytra.Error } {
+    let b = cytra.args.one(id)
+    cytra.codec.put_message(mut b, m)
+    let _ = cytra.Host.call(cytra.op.WS_SEND, b)?
+}
+pub fn send_text(id: str, text: str) needs { cytra.Host } fails { cytra.Error } { send(id, .Text(text.clone()))? }
+pub fn close(id: str, code: u16, reason: str) needs { cytra.Host } fails { cytra.Error } {
+    let b = cytra.args.one(id)
+    b.push_u16_le(code)
+    cytra.wire.put_str(mut b, reason)
+    let _ = cytra.Host.call(cytra.op.WS_CLOSE, b)?
+}
+pub fn set_attachment(id: str, attachment: Option<std.bytes.Bytes>) needs { cytra.Host } fails { cytra.Error } {
+    let b = cytra.args.one(id)
+    cytra.wire.put_opt_bytes(mut b, attachment)
+    let _ = cytra.Host.call(cytra.op.WS_ATTACH, b)?
+}
+/// This actor's open connections, optionally only those with a tag.
+pub fn list(tag: Option<str>) -> Vec<cytra.Socket> needs { cytra.Host } fails { cytra.Error } {
+    let b = std.bytes.Bytes.new()
+    match tag {
+        .Some(t) => { b.push_byte(1); cytra.wire.put_str(mut b, t) }
+        .None => b.push_byte(0)
+    }
+    let out = cytra.Host.call(cytra.op.WS_LIST, b)?
+    sockets(out) catch { _ => fail cytra.args.bad() }
+}
+fn sockets(b: std.bytes.Bytes) -> Vec<cytra.Socket> fails { cytra.wire.Malformed } {
+    let r = cytra.wire.Reader {}
+    let n = r.u32(b.view_of())?
+    let out: Vec<cytra.Socket> = []
+    for _i in 0..n { out.push(cytra.codec.get_socket(mut r, b.view_of())?) }
+    out
+}
+pub fn get(id: str) -> Option<cytra.Socket> needs { cytra.Host } fails { cytra.Error } {
+    let all = sockets(cytra.Host.call(cytra.op.WS_GET, cytra.args.one(id))?) catch { cytra.wire.Malformed {} => fail cytra.args.bad(), _ => ? }
+    if all.len() == 0 { return .None }
+    (try all.pop()).ok()
+}

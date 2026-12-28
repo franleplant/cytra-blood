@@ -1,0 +1,160 @@
+/// Requests between the nodes of a fleet, over HTTP on the internal listener. Each is signed with
+/// a key that is made once and kept in the bucket: who can read the bucket may join the fleet.
+namespace cytra_node
+
+const MAX_SKEW_MS: i64 = 60_000
+
+enum Forwarded {
+    Answered(std.bytes.Bytes)
+    Failed(Fail)
+    /// The peer does not own the cell.
+    Moved
+    /// Nothing answers at that address.
+    Unreachable
+}
+
+fn signature(key: str, path: str, at: str, body: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 64)
+    b.push_str(path)
+    b.push_str("\n$at\n")
+    b.push_bytes(body)
+    web.hex(std.crypto.hmac_sha256(key, b.view_of()))
+}
+
+/// Compares without telling by its duration where two strings differ.
+fn same_secret(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() { diff = diff | (a.byte(i) ^ b.byte(i)) }
+    diff == 0
+}
+
+enum Sent { Got(web.Response), Refused, Lost(str) }
+
+/// One request to a peer. `Refused`: it was never received.
+fn Node.ask(n: Node, addr: str, path: str, move body: std.bytes.Bytes, limit_ms: u64) -> Sent needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let at = "${now_ms()}"
+    let q = web.Request { method: "POST", url: path.clone(), body }
+    q.push_header("x-cytra-at", at)
+    q.push_header("x-cytra-signature", signature(n.peer_key, path, at, q.body.view_of()))
+    // A connection on which something can be read while nothing was asked is a closed one.
+    // Checked before the request goes out: later, nobody could tell whether it was received.
+    while true {
+        let pooled = Mutex.with(n.peers, { mut v => take_conn(mut v, addr) })
+        match move pooled {
+            .Some(c) => if web.wait_raw(c.fd.borrow().raw_fd(), .Some(0)) { web.Conn.close(move c) } else { return n.ask_on(move c, addr, q, limit_ms) }
+            .None => break
+        }
+    }
+    let where = resolve(addr) catch { _ => return .Refused }
+    let fd = std.sys.Net.connect(where, .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch { _ => return .Refused }
+    n.ask_on(web.Conn.new(move fd), addr, q, limit_ms)
+}
+
+fn take_conn(mut v: Vec<PeerConn>, addr: str) -> Option<web.Conn> {
+    let i = v.len()
+    while i > 0 {
+        i -= 1
+        if v[i].addr == addr {
+            match move (try v.swap_remove(i)) {
+                .Ok(p) => {
+                    let PeerConn { addr: _, conn } = move p
+                    return .Some(move conn)
+                }
+                .Err(_) => return .None
+            }
+        }
+    }
+    .None
+}
+
+fn Node.ask_on(n: Node, move conn: web.Conn, addr: str, q: web.Request, limit_ms: u64) -> Sent needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let c = move conn
+    c.deadline_ns = std.sys.Clock.now() + limit_ms * 1_000_000
+    match try round_trip(mut c, addr, q) {
+        .Ok(got) => {
+            let keep = !got.close && Mutex.with(n.peers, { v => v.len() < 256 })
+            if keep { Mutex.with(n.peers, { mut v => v.push_linear(PeerConn { addr: addr.clone(), conn: move c }) }) } else { web.Conn.close(move c) }
+            .Got(got.msg)
+        }
+        .Err(e) => {
+            web.Conn.close(move c)
+            .Lost("$e")
+        }
+    }
+}
+
+/// Runs an event on the peer that owns the cell.
+fn Node.forward(n: Node, addr: str, key: str, code: u8, body: [u8], chain: Vec<str>) -> Forwarded needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let b = std.bytes.Bytes.with_capacity(body.len() + key.len() + 64)
+    cytra.wire.put_str(mut b, key)
+    b.push_byte(code)
+    cytra.wire.put_strs(mut b, chain)
+    b.push_bytes(body)
+    match n.ask(addr, "/invoke", move b, 60_000) {
+        .Refused => .Unreachable
+        // It may have run or not. Only the caller knows whether running it again is safe.
+        .Lost(e) => .Failed(unavailable("the owner of $key stopped answering: $e"))
+        .Got(r) => match r.status {
+            200 => .Answered(r.body.clone())
+            421 => .Moved
+            _ => {
+                let rd = cytra.wire.Reader {}
+                let e = cytra.codec.get_error(mut rd, r.body.view_of()) ?? cytra.error("peer: status ${r.status}")
+                .Failed(Fail { status: r.status, message: e.message, kind: e.kind })
+            }
+        }
+    }
+}
+
+/// False only when the holder says so or is gone.
+fn Node.send_there(n: Node, holder: str, id: str, bytes: std.bytes.Bytes, last: bool) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let b = std.bytes.Bytes.new()
+    cytra.wire.put_str(mut b, id)
+    cytra.wire.put_bool(mut b, last)
+    b.push_bytes(bytes.view_of())
+    match n.ask(holder, "/socket", move b, 10_000) { .Got(r) => r.status != 404, .Refused => false, .Lost(_) => true }
+}
+fn Node.holds(n: Node, holder: str, id: str) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    match n.ask(holder, "/holds", cytra.owned(id), 5_000) { .Got(r) => r.status != 404, .Refused => false, .Lost(_) => true }
+}
+
+/// Answers a request on the internal listener.
+fn Node.internal(n: Node, q: web.Request) -> web.Response needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    if q.url == "/healthz" {
+        return if now_ms() < n.lease_until.load(.Acquire) { web.Response.text(200, "ok") } else { web.Response.text(503, "no lease") }
+    }
+    let at = q.header("x-cytra-at") ?? ""
+    let sent = std.num.parse_i64(at) ?? 0
+    let skew = now_ms() - sent
+    let good = same_secret(signature(n.peer_key, q.url, at, q.body.view_of()), q.header("x-cytra-signature") ?? "")
+    if !good || skew > MAX_SKEW_MS || skew < -MAX_SKEW_MS { return web.Response.text(401, "bad signature") }
+    let b = q.body.view_of()
+    let r = cytra.wire.Reader {}
+    match q.url {
+        "/invoke" => match try n.peer_invoke(b) {
+            .Ok(p) => match p { .Done(out) => web.Response { body: out.clone() }, .Remote(_) => web.Response.text(421, "not mine") }
+            .Err(e) => {
+                let out = std.bytes.Bytes.new()
+                cytra.codec.put_error(mut out, cytra.Error { message: e.message.clone(), kind: e.kind })
+                web.Response { status: e.status, body: out }
+            }
+        }
+        "/socket" => {
+            let (id, last) = try { (r.str(b)?, r.bool(b)?) } catch { _ => return web.Response.text(400, "malformed") }
+            let found = n.send_here(id, cytra.owned(b[r.at..b.len()]), last)
+            web.Response { status: if found { 200 } else { 404 } }
+        }
+        "/holds" => {
+            let id = q.body.to_str() ?? ""
+            web.Response { status: if Mutex.with(n.sockets, { s => s.index.contains(id) }) { 200 } else { 404 } }
+        }
+        _ => web.Response.text(404, "not found")
+    }
+}
+
+fn Node.peer_invoke(n: Node, b: [u8]) -> Placed needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let r = cytra.wire.Reader {}
+    let (key, code, chain) = try { (r.str(b)?, r.byte(b)?, r.strs(b)?) } catch { _ => fail malformed() }
+    n.place(key, code, b[r.at..b.len()], chain)?
+}

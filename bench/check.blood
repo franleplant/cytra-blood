@@ -1,0 +1,583 @@
+/// The checks. Every one goes through HTTP or a WebSocket and holds for both versions of Cytra.
+namespace bench
+
+pub struct Report { suite: str, passed: u64 = 0, failed: u64 = 0 }
+
+fn Report.ok(mut r: Report, what: str, good: bool, detail: str) needs { std.sys.Stdio } {
+    if good {
+        r.passed += 1
+        say("  ok    $what")
+    } else {
+        r.failed += 1
+        say("  FAIL  $what: $detail")
+    }
+}
+fn Report.eq(mut r: Report, what: str, got: str, want: str) needs { std.sys.Stdio } {
+    r.ok(what, got == want, "got `${cut(got)}`, want `${cut(want)}`")
+}
+fn Report.num(mut r: Report, what: str, got: i64, want: i64) needs { std.sys.Stdio } { r.ok(what, got == want, "got $got, want $want") }
+/// Status and body.
+fn Report.reply(mut r: Report, what: str, got: Reply, status: u16, body: str) needs { std.sys.Stdio } {
+    r.eq(what, "${got.status} ${got.body}", "$status $body")
+}
+fn Report.status(mut r: Report, what: str, got: Reply, status: u16) needs { std.sys.Stdio } {
+    r.ok(what, got.status == status, "got ${got.status} `${cut(got.body)}`, want $status")
+}
+
+fn cut(s: str) -> str { if s.len() > 300 { "${s[0..std.text.floor_char_boundary(s, 300)]}..." } else { s.clone() } }
+
+/// Polls until `done` holds.
+fn eventually(ms: i64, done: () -> bool) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let until = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    while std.sys.Clock.now() < until {
+        if done() { return true }
+        pause(50)
+    }
+    false
+}
+
+@derive(std.Json) struct CounterState { value: i64 = -1, hits_since_wake: i64 = -1, history: i64 = -1 }
+fn state(port: u16, name: str) -> CounterState needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let last = ""
+    // A crash or a pause may leave a node without its lease for a moment.
+    for _try in 0..60 {
+        let r = get(port, "/counter/$name")
+        if (try std.json.decode<CounterState>(r.body)) is .Ok(s) { return s }
+        last = "${r.status} ${r.body}"
+        pause(250)
+    }
+    std.sys.Stdio.eprintln("counter $name: $last")
+    CounterState {}
+}
+fn value(port: u16, name: str) -> i64 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll } { state(port, name).value }
+
+/// One node: every route of the counter example.
+pub fn counter(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.env = ["CYTRA_IDLE_EVICT_S=1"]
+    f.deploy("counter", [])?
+    f.start(1)?
+    let p = f.public(1)
+    r.reply("first increment", post(p, "/counter/x/inc", ""), 200, "1")
+    r.reply("second increment", post(p, "/counter/x/inc", ""), 200, "2")
+    r.reply("actors are separate", post(p, "/counter/y/inc", ""), 200, "1")
+    r.reply("a failed event is an error", post(p, "/counter/x/fail", ""), 500, "deliberate failure")
+    r.num("a failed event rolls back", value(p, "x"), 2)
+    r.num("rows roll back too", state(p, "x").history, 2)
+    r.reply("the entry point calls actors", get(p, "/total/x,y"), 200, "3")
+    r.status("KV put", send(p, request("PUT", "/kv/k1", "v1")), 204)
+    r.reply("KV get", get(p, "/kv/k1"), 200, "v1")
+    r.status("KV miss", get(p, "/kv/missing"), 404)
+    r.status("R2 put", send(p, request("PUT", "/files/docs/a.txt", "hello r2")), 204)
+    r.reply("R2 get", get(p, "/files/docs/a.txt"), 200, "hello r2")
+    r.reply("R2 list", get(p, "/files/_list"), 200, "docs/a.txt")
+    r.status("R2 delete", send(p, request("DELETE", "/files/docs/a.txt", "")), 204)
+    r.status("R2 miss", get(p, "/files/docs/a.txt"), 404)
+    let before = value(p, "x")
+    r.eq("a re-entrant call sees the write before it", get(p, "/selfcall/x").body.trim().clone(), "${before + 1}")
+    r.eq("nested calls within the limit", get(p, "/recurse/x/3").body.trim().clone(), "${before + 1}")
+    r.status("calls nested too deep are refused", get(p, "/recurse/x/9"), 409)
+    r.status("the actor still works", post(p, "/counter/x/inc", ""), 200)
+    before = value(p, "x")
+    r.reply("alarm", post(p, "/counter/x/alarm?in=200", ""), 200, "scheduled")
+    r.ok("the alarm runs", eventually(10_000) { value(p, "x") == before + 100 }, "value ${value(p, "x")}")
+    r.status("flaky alarm", post(p, "/counter/fl/flaky-alarm", ""), 200)
+    r.ok("a failed alarm is retried", eventually(15_000) { value(p, "fl") > 0 }, "value ${value(p, "fl")}")
+    let refused: Vec<str> = [
+        "/**/COMMIT", "/**/ATTACH DATABASE '/tmp/cytra-escape.db' AS x", "-- x\nPRAGMA journal_mode=DELETE", "SELECT * FROM _cytra_alarm",
+        "DROP TABLE _cytra_kv", "CREATE TABLE a(x); CREATE TABLE b(x)", "ROLLBACK", "VACUUM"
+    ]
+    for sql in refused { r.status("SQL refused: ${sql.replace("\n", " ")}", post(p, "/counter/g/sql", sql), 400) }
+    r.reply("SQL allowed", post(p, "/counter/g/sql", "SELECT 1"), 200, "ok")
+    for _i in 0..3 { let _ = post(p, "/counter/idle/inc", "") }
+    pause(4000)
+    let s = state(p, "idle")
+    r.num("an idle actor keeps its storage", s.value, 3)
+    r.num("an idle actor loses its memory", s.hits_since_wake, 1)
+    f.deploy("counter", [("actors\" }", "actors v2\" }")])?
+    r.ok("a new deployment takes over", eventually(10_000) { get(p, "/hello").body.contains("v2") }, get(p, "/hello").body)
+    r.reply("state survives a deployment", post(p, "/counter/x/inc", ""), 200, "${before + 101}")
+    f.kill(1)
+    f.start(1)?
+    r.reply("state survives kill -9 of the only node", post(p, "/counter/x/inc", ""), 200, "${before + 102}")
+}
+
+/// Compares every counter with what its clients saw.
+fn audit(mut r: Report, what: str, port: u16, o: Outcome) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let bad_keys = ""
+    let unknown: u64 = 0
+    for k in 0..o.acked.len() {
+        let s = state(port, "c$k")
+        let least = o.acked[k].to_i64()
+        unknown += o.unknown[k]
+        if s.value < least || s.value > least + o.unknown[k].to_i64() || s.history != s.value {
+            bad_keys.push(" c$k=${s.value} rows=${s.history} acknowledged=$least unknown=${o.unknown[k]};")
+        }
+    }
+    r.ok("$what (${o.total()} acknowledged, $unknown unknown)", bad_keys == "" && o.total() > 0, bad_keys)
+}
+
+/// Several nodes, crashes and pauses under load.
+pub fn failover(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.deploy("counter", [])?
+    f.start(1)?
+    f.start(2)?
+    let a = f.public(1)
+    let b = f.public(2)
+    let both: Vec<u16> = [a, b]
+    let o = run(Plan { ports: both.clone(), url: "/counter/shared/inc", clients: 20, each: 10 })
+    r.num("concurrent increments through two nodes", o.total().to_i64(), 200)
+    r.num("both nodes see them", value(a, "shared") * 1000 + value(b, "shared"), 200_200)
+    let _ = post(a, "/counter/px/inc", "")
+    let _ = post(b, "/counter/py/inc", "")
+    r.eq("re-entrant calls across nodes", get(a, "/pingpong/px/py").body.trim().clone(), "2")
+
+    let l = Load.start(Plan { ports: both.clone(), url: "/counter/c{k}/inc", clients: 16, keys: 8, ms: 14_000 })
+    pause(2000)
+    f.kill(1)
+    pause(6000)
+    let again = try f.start(1)
+    let first = Load.finish(move l)
+    if again is .Err(e) { fail e }
+    audit(mut r, "kill -9 of node 1 under load loses nothing", b, first)
+    f.kill(2)
+    audit(mut r, "nor does kill -9 of node 2 afterwards", a, first)
+    f.start(2)?
+
+    // A paused owner wakes up after its lease has passed to the other node.
+    // Reads only: a paused owner must not answer from its old copy when it wakes.
+    for k in 0..8 { let _ = post(a, "/counter/ro$k/inc", "") }
+    let stopped = try f.signal(1, "STOP")
+    pause(4500)
+    for k in 0..8 { let _ = post(b, "/counter/ro$k/inc", "") }
+    let resumed = try f.signal(1, "CONT")
+    r.ok("node 1 was paused", stopped.is_ok() && resumed.is_ok(), "kill failed")
+    let stale: u64 = 0
+    for _i in 0..40 {
+        for k in 0..8 {
+            let v = std.json.decode<CounterState>(get(a, "/counter/ro$k").body) ?? CounterState { value: 2 }
+            if v.value != 2 { stale += 1 }
+        }
+        pause(5)
+    }
+    r.num("an owner paused past its lease answers no old reads", stale.to_i64(), 0)
+    if !wait_port(a, 500) { f.kill(1); f.start(1)? }
+
+    let seen: Vec<i64> = []
+    for k in 0..8 { seen.push(std.num.max(value(a, "c$k"), 0)) }
+    let l2 = Load.start(Plan { ports: both.clone(), url: "/counter/c{k}/inc", clients: 16, keys: 8, ms: 12_000 })
+    pause(1500)
+    let _ = try f.signal(1, "STOP")
+    pause(5500)
+    let _ = try f.signal(1, "CONT")
+    let second = Load.finish(move l2)
+    // A node may choose to exit when it finds its lease gone; a supervisor starts it again.
+    if !wait_port(a, 500) { f.kill(1); f.start(1)? }
+    for k in 0..8 { second.acked[k] += seen[k].to_u64() }
+    audit(mut r, "an owner paused past its lease acknowledges nothing false", b, second)
+    r.num("both nodes agree afterwards", value(a, "c0"), value(b, "c0"))
+}
+
+/// A cron trigger on two nodes.
+pub fn cron(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.deploy("counter", [("\"kv_namespaces\"", "\"triggers\": { \"crons\": [\"* * * * *\"] },\n  \"kv_namespaces\"")])?
+    f.start(1)?
+    f.start(2)?
+    let a = f.public(1)
+    r.ok("a cron trigger runs", eventually(62_000) { value(a, "cron") == 1 }, "ran ${value(a, "cron")} times")
+    pause(5000)
+    r.num("once in the fleet", value(f.public(2), "cron"), 1)
+}
+
+@derive(std.Json) struct Tally { hits: i64 = -1, actor_notes: i64 = -1 }
+fn tally(port: u16) -> (i64, i64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let t = std.json.decode<Tally>(post(port, "/api/tally/ann", "").body) ?? Tally {}
+    (t.hits, t.actor_notes)
+}
+
+fn page(examples: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("$examples/assets-d1/public/$name", mut b) ?? ()
+    .Some(b.to_str() ?? "")
+}
+
+struct AssetCase { path: str, headers: Vec<(str, str)> = [], method: str = "GET", status: u16 = 200, body: Option<str> = .None, answer: Vec<(str, str)> = [] }
+
+/// Static assets, rule files and D1.
+pub fn assets(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.deploy("assets-d1", [])?
+    f.start(1)?
+    f.start(2)?
+    f.migrate("assets-d1", "DB")?
+    let p = f.public(1)
+    let dir = f.o.examples.clone()
+    let nav = ("sec-fetch-mode", "navigate")
+    let etag = get(p, "/style.css").header("etag")
+    r.ok("assets have an etag", etag.len() > 10, etag)
+    let html = ("content-type", "text/html; charset=utf-8")
+    let revalidate = ("cache-control", "public, max-age=0, must-revalidate")
+    let year = ("cache-control", "public, max-age=31536000, immutable")
+    let cases: Vec<AssetCase> = [
+        AssetCase { path: "/style.css", body: page(dir, "style.css"), answer: [("content-type", "text/css; charset=utf-8"), revalidate.clone(), ("x-served-by", ""), ("x-content-type-options", "nosniff")] }
+        AssetCase { path: "/data.json", answer: [("content-type", "application/json")] }
+        AssetCase { path: "/style.css", headers: [("if-none-match", etag.clone())], status: 304, body: .Some(""), answer: [("etag", etag.clone())] }
+        AssetCase { path: "/style.css", headers: [("if-none-match", "\"nope\", W/$etag")], status: 304 }
+        AssetCase { path: "/style.css", headers: [("if-none-match", "\"other\"")] }
+        AssetCase { path: "/style.css", method: "HEAD", body: .Some(""), answer: [("content-length", "${(page(dir, "style.css") ?? "").len()}")] }
+        AssetCase { path: "/", body: page(dir, "index.html"), answer: [html.clone()] }
+        AssetCase { path: "/about", body: page(dir, "about.html") }
+        AssetCase { path: "/about.html", status: 307, answer: [("location", "/about")] }
+        AssetCase { path: "/index.html", status: 307, answer: [("location", "/")] }
+        AssetCase { path: "/docs", status: 307, answer: [("location", "/docs/")] }
+        AssetCase { path: "/docs/index.html?x=1", status: 307, answer: [("location", "/docs/?x=1")] }
+        AssetCase { path: "/docs/", body: page(dir, "docs/index.html"), answer: [("x-section", "docs"), ("x-robots-tag", "noindex"), ("x-doc-page", "")] }
+        AssetCase { path: "/app/route", headers: [nav.clone()], body: page(dir, "index.html") }
+        AssetCase { path: "/app/missing.js", body: .Some("worker: /app/missing.js"), answer: [("x-served-by", "worker")] }
+        AssetCase { path: "/style.css", method: "POST", body: .Some("worker: /style.css") }
+        AssetCase { path: "/auth/callback?redirect_uri=https://example.com/", body: .Some("worker: /auth/callback") }
+        AssetCase { path: "/api/asset?path=/style.css", body: page(dir, "style.css"), answer: [("x-via", "binding"), ("content-type", "text/css; charset=utf-8")] }
+        AssetCase { path: "/api/asset?path=/style.css", headers: [("if-none-match", etag.clone())], status: 304 }
+        AssetCase { path: "/api/asset?path=/no/such/page", body: page(dir, "index.html") }
+        AssetCase { path: "/api/asset?path=https://example.com/about", body: page(dir, "about.html") }
+        AssetCase { path: "/_redirects", body: .Some("worker: /_redirects") }
+        AssetCase { path: "/home", status: 301, answer: [("location", "/")] }
+        AssetCase { path: "/old-about", status: 308, answer: [("location", "/about")] }
+        AssetCase { path: "/blog/featured", status: 303, answer: [("location", "/about")] }
+        AssetCase { path: "/blog/2024/notes", status: 302, answer: [("location", "/docs/2024/notes")] }
+        AssetCase { path: "/source", status: 307, answer: [("location", "https://example.com/cytra"), ("x-content-type-options", "")] }
+        AssetCase { path: "/home?ref=mail", status: 301, answer: [("location", "/?ref=mail")] }
+        AssetCase { path: "/source?a=1&b", status: 307, answer: [("location", "https://example.com/cytra?a=1&b")] }
+        AssetCase { path: "/blog/a%3Fb%23c", status: 302, answer: [("location", "/docs/a%3Fb%23c")] }
+        AssetCase { path: "/blog/a%0D%0Ab", status: 302, answer: [("location", "/docs/a%0D%0Ab")] }
+        AssetCase { path: "/docs/a%0D%0Ab", headers: [nav.clone()], answer: [("x-doc-page", "a%0D%0Ab")] }
+        AssetCase { path: "/people/ana", body: page(dir, "about.html"), answer: [html.clone()] }
+        AssetCase { path: "/home", method: "POST", body: .Some("worker: /home") }
+        AssetCase { path: "/app.js", answer: [year.clone(), ("x-content-type-options", "nosniff")] }
+        AssetCase { path: "/docs/404", body: page(dir, "docs/404.html"), answer: [("x-section", "docs"), ("x-robots-tag", ""), ("x-doc-page", "404")] }
+        AssetCase { path: "/style.css", headers: [("host", "acme.cytra.test:8080")], answer: [("x-tenant", "acme")] }
+        AssetCase { path: "/style.css", answer: [("x-tenant", "")] }
+        AssetCase { path: "/docs/nowhere/deep", headers: [nav.clone()], body: page(dir, "index.html"), answer: [("x-section", "docs")] }
+        AssetCase { path: "/api/asset?path=/app.js", answer: [year.clone(), ("x-via", "binding")] }
+        AssetCase { path: "/api/asset?path=/blog/a", status: 302, answer: [("location", "/docs/a")] }
+        AssetCase { path: "/api/asset?path=/people/bo", body: page(dir, "about.html") }
+        AssetCase { path: "/api/asset?path=https://globex.cytra.test/style.css", answer: [("x-tenant", "globex")] }
+    ]
+    asset_cases(mut r, p, "", cases)
+
+    let q = f.public(2)
+    let notes = "/api/notes"
+    r.ok("D1 starts with its migrations", get(p, notes).body.contains("\"tag\":\"seed\""), get(p, notes).body)
+    let added = post(p, notes, "from one")
+    r.ok("D1 insert", added.status == 200 && added.body.contains("\"changes\":1") && added.body.contains("\"changed_db\":true"), added.body)
+    r.status("a constraint holds across nodes", post(q, notes, "from one"), 409)
+    r.ok("D1 reads from another node", get(q, notes).body.contains("\"body\":\"from one\""), get(q, notes).body)
+    r.reply("D1 batch", post(q, "/api/batch", "[\"b1\",\"b2\",\"b3\"]"), 200, "{\"statements\":3}")
+    r.status("a failing D1 batch", post(p, "/api/batch", "[\"b4\",\"b1\"]"), 409)
+    let all = get(p, notes).body
+    r.ok("a failing D1 batch keeps nothing", all.contains("\"b3\"") && !all.contains("\"b4\""), all)
+    r.reply("D1 exec", post(p, "/api/exec", "CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 'x'); INSERT INTO t VALUES (2.5, NULL)"), 200, "{\"count\":3}")
+    let rows = post(q, "/api/query", "SELECT a, b, typeof(a) AS ty FROM t ORDER BY a").body
+    r.ok("D1 values keep their types", rows.contains("\"integer\"") && rows.contains("\"real\"") && rows.contains("2.5") && rows.contains("null"), rows)
+    r.status("D1 refuses transactions", post(p, "/api/query", "BEGIN"), 400)
+    r.status("D1 reports SQL errors", post(p, "/api/query", "SELECT nope FROM t"), 400)
+    r.status("D1 update", send(p, request("PUT", "/api/notes/1", "edited")), 200)
+    r.ok("the update is there", get(q, "/api/notes/1").body.contains("edited"), get(q, "/api/notes/1").body)
+    r.status("D1 delete", send(q, request("DELETE", "/api/notes/1", "")), 200)
+    r.status("the row is gone", get(p, "/api/notes/1"), 404)
+    r.ok("an actor writes to D1", tally(p) == (1, 1), "wrong counts")
+    r.ok("and again from the other node", tally(q) == (2, 2), "wrong counts")
+    let o = run(Plan { ports: [p, q], url: "/api/notes", body: "same", clients: 16, each: 5 })
+    r.num("a unique row is inserted once by 80 racing requests", o.total().to_i64(), 1)
+    f.kill(1)
+    r.ok("D1 survives its node", get(q, notes).body.contains("from one") && get(q, notes).body.contains("same"), get(q, notes).body)
+    f.start(1)?
+    f.kill(2)
+    r.ok("and the other one", get(p, notes).body.contains("from one"), get(p, notes).body)
+
+    f.deploy("assets-d1", [("single-page-application", "404-page"), ("auto-trailing-slash", "none")])?
+    r.ok("404-page is deployed", eventually(10_000) { get(p, "/about").body == "worker: /about" }, "timed out")
+    asset_cases(mut r, p, "404-page: ", [
+        AssetCase { path: "/docs/missing", headers: [nav.clone()], status: 404, body: page(dir, "docs/404.html") }
+        AssetCase { path: "/nope/deeper", headers: [nav.clone()], status: 404, body: page(dir, "404.html") }
+        AssetCase { path: "/api/asset?path=/zzz", status: 404, body: page(dir, "404.html") }
+        AssetCase { path: "/nope", body: .Some("worker: /nope") }
+        AssetCase { path: "/about.html", body: page(dir, "about.html") }
+        AssetCase { path: "/about", headers: [nav.clone()], status: 404 }
+    ])
+    f.deploy("assets-d1", [("\"run_worker_first\": false", "\"run_worker_first\": true")])?
+    r.ok("run_worker_first is deployed", eventually(10_000) { get(p, "/style.css").body == "worker: /style.css" }, "timed out")
+    asset_cases(mut r, p, "run_worker_first: ", [
+        AssetCase { path: "/home", body: .Some("worker: /home") }
+        AssetCase { path: "/api/asset?path=/style.css", body: page(dir, "style.css") }
+        AssetCase { path: "/api/asset?path=/home", status: 301, answer: [("location", "/")] }
+    ])
+}
+
+fn asset_cases(mut r: Report, port: u16, title: str, cases: Vec<AssetCase>) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    for c in cases {
+        let q = request(c.method, c.path, "")
+        for h in c.headers { q.push_header(h.0, h.1) }
+        let got = send(port, q)
+        let wrong = if got.status != c.status { " status ${got.status}, want ${c.status}" } else { "" }
+        if c.body is .Some(b) { if got.body != b { wrong.push(" body `${cut(got.body)}`") } }
+        for h in c.answer { if got.header(h.0) != h.1 { wrong.push(" ${h.0} `${got.header(h.0)}`, want `${h.1}`") } }
+        let with = ""
+        for h in c.headers { with.push(" [${h.0}]") }
+        r.ok("$title${c.method} ${c.path}$with", wrong == "", wrong)
+    }
+}
+
+fn members(port: u16, room: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } { get(port, "/room/$room/members").body }
+
+@derive(std.Json) struct Closed { user: str, code: i64, clean: bool }
+/// Whether the room saw exactly this one close event.
+fn closed(port: u16, room: str, user: str, code: i64, clean: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let all = std.json.decode<Vec<Closed>>(get(port, "/room/$room/closes").body) ?? []
+    all.len() == 1 && all[0].user == user && all[0].code == code && all[0].clean == clean
+}
+
+/// Hibernatable WebSockets on two nodes.
+pub fn chat(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.env = ["CYTRA_IDLE_EVICT_S=1"]
+    f.deploy("chat", [])?
+    f.start(1)?
+    f.start(2)?
+    let a = f.public(1)
+    let b = f.public(2)
+    let alice = Socket.open(a, "/room/lobby/ws?user=alice")?
+    defer Socket.drop(move alice)
+    let bob = Socket.open(b, "/room/lobby/ws?user=bob")?
+    defer Socket.drop(move bob)
+    r.eq("members on both nodes", members(a, "lobby"), "[\"alice\",\"bob\"]")
+    alice.say("hello")
+    r.eq("a broadcast reaches its sender", alice.text(), "alice: hello")
+    r.eq("and a client of the other node", bob.text(), "alice: hello")
+    bob.say("/to alice psst")
+    r.eq("a tagged message", alice.text(), "bob (private): psst")
+    bob.say("hi all")
+    r.eq("others do not get it", bob.text(), "bob: hi all")
+    r.eq("order is kept", alice.text(), "bob: hi all")
+    alice.binary([1, 2, 3])
+    let echo = alice.next(20_000)
+    r.ok("binary messages", echo == .Binary([1, 2, 3]), "$echo")
+    r.eq("messages are stored", get(b, "/room/lobby/history").body, "2")
+    alice.say("whoami")
+    let who = alice.text()
+    r.ok("attachments", who.contains("\"user\":\"alice\"") && !who.contains("\"handled\":1}"), who)
+    alice.say("/nick alicia")
+    // Long enough for the room to leave memory while both sockets stay open.
+    pause(4000)
+    alice.say("whoami")
+    who = alice.text()
+    r.ok("the room hibernates; the attachment stays", who.contains("\"user\":\"alicia\"") && who.contains("\"handled\":1"), who)
+    alice.say("back")
+    r.eq("a hibernated room still broadcasts", bob.text(), "alicia: back")
+    let _ = alice.text()
+    bob.say("/bye")
+    let bye = bob.next(20_000)
+    r.ok("the room closes a socket", bye == .Close(1000), "$bye")
+    r.ok("bob is gone", eventually(10_000) { members(a, "lobby") == "[\"alicia\"]" }, members(a, "lobby"))
+    alice.close(1000, "done")
+    r.ok("a client close is an event", eventually(10_000) { closed(b, "lobby", "alicia", 1000, true) }, get(b, "/room/lobby/closes").body)
+
+    // Three nodes; whichever owns the room dies while the others hold the clients.
+    f.start(3)?
+    let c = f.public(3)
+    let carol = Socket.open(b, "/room/e/ws?user=carol")?
+    defer Socket.drop(move carol)
+    let dan = Socket.open(c, "/room/e/ws?user=dan")?
+    defer Socket.drop(move dan)
+    let eve = Socket.open(a, "/room/e/ws?user=eve")?
+    defer Socket.drop(move eve)
+    r.eq("three members", members(c, "e"), "[\"carol\",\"dan\",\"eve\"]")
+    f.kill(1)
+    let gone = eve.next(10_000)
+    r.ok("a dead node's client is cut off", gone == .Gone, "$gone")
+    carol.say("anyone?")
+    r.eq("the room goes on after kill -9", dan.text(), "carol: anyone?")
+    r.eq("for its sender too", carol.text(), "carol: anyone?")
+    r.ok("the lost client becomes a close event", eventually(20_000) { closed(b, "e", "eve", 1006, false) }, get(b, "/room/e/closes").body)
+    r.eq("and leaves the members", members(b, "e"), "[\"carol\",\"dan\"]")
+    r.eq("the others are told", carol.text(), "* eve left")
+}
+
+@derive(std.Json) struct Delivery {
+    queue: str = "", id: str = "", body: str = "", attempts: i64 = 0, batch_size: i64 = 0, timestamp: i64 = 0, at: i64 = 0, node: str = ""
+}
+@derive(std.Json) struct Sink { deliveries: Vec<Delivery> = [], counters: Map<str, i64> = Map.new() }
+
+fn sink(port: u16) -> Sink needs { std.sys.Net, std.sys.Clock, std.sys.Poll } { std.json.decode<Sink>(get(port, "/sink").body) ?? Sink {} }
+fn Sink.count(s: Sink, key: str) -> i64 { s.counters.get_cloned(key) ?? 0 }
+fn Sink.on(s: Sink, queue: str) -> i64 {
+    let n: i64 = 0
+    for d in s.deliveries { if d.queue == queue { n += 1 } }
+    n
+}
+/// How many different messages with this body arrived.
+fn Sink.distinct(s: Sink, body: str) -> i64 {
+    let ids: Map<str, bool> = Map.new()
+    for d in s.deliveries { if d.body == body { ids.insert(d.id.clone(), true) } }
+    ids.len().to_i64()
+}
+/// The attempts of the deliveries of one message, as `1,2,3`.
+fn Sink.attempts(s: Sink, queue: str, body: str) -> str {
+    let out = ""
+    for d in s.deliveries {
+        if d.queue == queue && d.body == body {
+            if out != "" { out.push(",") }
+            out.push("${d.attempts}")
+        }
+    }
+    out
+}
+
+/// Queues: batches, delays, retries, dead letters, concurrency, crashes.
+pub fn queues(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.deploy("queues-workflows", [])?
+    f.start(1)?
+    f.start(2)?
+    let a = f.public(1)
+    let b = f.public(2)
+    r.reply("send", post(a, "/send/JOBS", "hello"), 202, "queued")
+    r.status("delayed send", post(b, "/send/JOBS?delay=2", "later"), 202)
+    r.status("batch send", post(a, "/send-batch/BATCH", "[\"m0\",\"m1\",\"m2\",\"m3\",\"m4\",\"m5\",\"m6\",\"m7\",\"m8\",\"m9\",\"m10\",\"m11\"]"), 202)
+    r.status("three outcomes in one batch", post(b, "/send-batch/JOBS", "[\"retry-me\",\"throw-it\",\"fine\"]"), 202)
+    let six = "[\"hold-0\",\"hold-1\",\"hold-2\",\"hold-3\",\"hold-4\",\"hold-5\"]"
+    r.status("serial send", post(a, "/send-batch/SERIAL", six), 202)
+    r.status("pair send", post(b, "/send-batch/PAIR", six), 202)
+    let done = eventually(40_000) {
+        let s = sink(a)
+        s.on("batched") >= 12 && s.on("jobs-dlq") >= 2 && s.on("serial") >= 6 && s.on("pair") >= 6 && s.attempts("jobs", "later") != ""
+    }
+    r.ok("everything is delivered", done, "timed out")
+    pause(1500)
+    let s = sink(b)
+    r.eq("a message is delivered once", s.attempts("jobs", "hello"), "1")
+    for d in s.deliveries { if d.body == "later" { r.ok("a delay is kept", d.at - d.timestamp >= 2000, "${d.at - d.timestamp} ms") } }
+    let sizes = ""
+    let fives: i64 = 0
+    for d in s.deliveries { if d.queue == "batched" { sizes.push(" ${d.batch_size}"); if d.batch_size == 5 { fives += 1 } } }
+    r.ok("batches of max_batch_size, then the rest", fives == 10 && s.on("batched") == 12, sizes)
+    r.eq("retries up to max_retries", s.attempts("jobs", "retry-me"), "1,2,3")
+    r.eq("a failed handler retries", s.attempts("jobs", "throw-it"), "1,2,3")
+    r.eq("what it acknowledged stays acknowledged", s.attempts("jobs", "fine"), "1")
+    r.eq("dead letters", "${s.attempts("jobs-dlq", "retry-me")} ${s.attempts("jobs-dlq", "throw-it")}", "1 1")
+    r.num("max_concurrency 1", s.count("serial:peak"), 1)
+    r.num("max_concurrency 2", s.count("pair:peak"), 2)
+    r.num("each serial message once", s.on("serial"), 6)
+    r.num("each pair message once", s.on("pair"), 6)
+
+    // Many senders while a node dies: nothing acknowledged is lost.
+    let l = Load.start(Plan { ports: [a, b], url: "/send/JOBS", body: "bulk", clients: 8, ms: 4000 })
+    pause(1500)
+    f.kill(2)
+    let sent = Load.finish(move l)
+    let n = sent.total().to_i64()
+    r.ok("$n messages sent around a kill -9 all arrive", eventually(90_000) { sink(a).distinct("bulk") >= n } && n > 0, "${sink(a).distinct("bulk")} arrived")
+    let extra = sink(a).distinct("bulk")
+    r.ok("none that nobody sent", extra <= n + sent.unknown[0].to_i64(), "$extra arrived, ${sent.unknown[0]} unknown")
+
+    // The node that runs a handler dies: the message comes back.
+    f.start(2)?
+    r.status("send to a slow handler", post(a, "/send/JOBS", "slow-crash"), 202)
+    r.ok("the slow handler starts", eventually(10_000) { sink(a).attempts("jobs", "slow-crash") == "1" }, "timed out")
+    let runner = ""
+    for d in sink(a).deliveries { if d.body == "slow-crash" { runner = d.node.clone() } }
+    let dead: u16 = if runner == "n1" { 1 } else { 2 }
+    f.kill(dead)
+    let alive = f.public(3 - dead)
+    r.ok("a crashed handler's message is delivered again", eventually(80_000) { sink(alive).attempts("jobs", "slow-crash") == "1,2" }, sink(alive).attempts("jobs", "slow-crash"))
+}
+
+fn status_of(port: u16, id: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } { get(port, "/wf/$id").body }
+fn reaches(port: u16, id: str, status: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    eventually(40_000) { status_of(port, id).contains("\"status\":\"$status\"") }
+}
+
+fn signup(port: u16, id: str, params: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } { post(port, "/wf/SIGNUP?id=$id", params) }
+fn approval(port: u16, id: str, params: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } { post(port, "/wf/APPROVAL?id=$id", params) }
+
+/// Workflows: steps, sleeps, retries, events, pausing, crashes.
+pub fn workflows(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
+    f.deploy("queues-workflows", [])?
+    f.start(1)?
+    f.start(2)?
+    let a = f.public(1)
+    let b = f.public(2)
+    r.reply("create", signup(a, "w1", "{\"name\":\"ann\",\"sleep_ms\":3000}"), 200, "w1")
+    r.ok("a sleeping instance waits", reaches(b, "SIGNUP/w1", "waiting"), status_of(b, "SIGNUP/w1"))
+    r.num("later steps have not run", sink(a).count("w1:send-email"), 0)
+    r.status("ids are unique", signup(a, "w1", "{}"), 409)
+    r.status("an unknown instance", get(a, "/wf/SIGNUP/nope"), 404)
+    r.reply("find tells absence", get(a, "/wf-find/SIGNUP/nope"), 200, "none")
+    let _ = signup(a, "ok", "{\"fail_times\":1,\"retries\":3}")
+    let _ = signup(a, "bad", "{\"fail_times\":100,\"retries\":2}")
+    let _ = signup(a, "big", "{\"fail_times\":100,\"retries\":1,\"big\":1048577,\"catch\":true}")
+    r.ok("it completes", reaches(a, "SIGNUP/w1", "complete"), status_of(a, "SIGNUP/w1"))
+    let out = status_of(a, "SIGNUP/w1")
+    r.ok("with its output", out.contains("\"user\":\"user-ann\"") && out.contains("\"flaky_attempts\":1"), out)
+    r.ok("a step is retried", reaches(a, "SIGNUP/ok", "complete") && status_of(a, "SIGNUP/ok").contains("\"flaky_attempts\":2"), status_of(a, "SIGNUP/ok"))
+    r.ok("retries run out", reaches(a, "SIGNUP/bad", "errored") && status_of(a, "SIGNUP/bad").contains("3 attempts"), status_of(a, "SIGNUP/bad"))
+    r.ok("a run can handle failed steps", reaches(a, "SIGNUP/big", "complete"), status_of(a, "SIGNUP/big"))
+    let caught = status_of(a, "SIGNUP/big")
+    r.ok("and sees their errors", caught.contains("flaky failed after 2 attempts: flaky failure 2") && caught.contains("1 MiB"), caught)
+    let s = sink(b)
+    for step in ["w1:create-user", "w1:flaky", "w1:send-email", "ok:create-user", "big:fallback", "big:send-email"] { r.num("$step ran once", s.count(step), 1) }
+    r.num("ok:flaky ran twice", s.count("ok:flaky"), 2)
+    r.num("bad:flaky ran three times", s.count("bad:flaky"), 3)
+    r.num("bad:send-email never ran", s.count("bad:send-email"), 0)
+
+    let _ = signup(a, "tr", "{\"panic_times\":2,\"retries\":3}")
+    r.ok("a crash in a step is a failed attempt", reaches(a, "SIGNUP/tr", "complete") && status_of(a, "SIGNUP/tr").contains("\"flaky_attempts\":3"), status_of(a, "SIGNUP/tr"))
+    r.num("the crashed step ran three times", sink(a).count("tr:flaky"), 3)
+    r.num("the step before it once", sink(a).count("tr:create-user"), 1)
+
+    let _ = signup(a, "ps", "{\"sleep_ms\":2000}")
+    let _ = reaches(a, "SIGNUP/ps", "waiting")
+    r.reply("pause", post(a, "/wf/SIGNUP/ps/pause", ""), 200, "ok")
+    pause(3000)
+    r.ok("a paused instance stays paused", status_of(a, "SIGNUP/ps").contains("paused") && sink(a).count("ps:send-email") == 0, status_of(a, "SIGNUP/ps"))
+    r.status("resume", post(b, "/wf/SIGNUP/ps/resume", ""), 200)
+    r.ok("and completes after resume", reaches(a, "SIGNUP/ps", "complete"), status_of(a, "SIGNUP/ps"))
+    r.status("a finished instance cannot be terminated", post(a, "/wf/SIGNUP/ps/terminate", ""), 409)
+    let _ = signup(a, "te", "{\"sleep_ms\":60000}")
+    let _ = reaches(a, "SIGNUP/te", "waiting")
+    r.status("terminate", post(a, "/wf/SIGNUP/te/terminate", ""), 200)
+    r.ok("terminated", status_of(b, "SIGNUP/te").contains("terminated"), status_of(b, "SIGNUP/te"))
+    r.status("a terminated instance cannot be paused", post(a, "/wf/SIGNUP/te/pause", ""), 409)
+
+    let _ = approval(a, "e1", "{}")
+    r.ok("an instance waits for an event", reaches(a, "APPROVAL/e1", "waiting"), status_of(a, "APPROVAL/e1"))
+    r.reply("an event of another type", post(a, "/wf/APPROVAL/e1/event/other", "1"), 200, "sent")
+    pause(500)
+    r.num("does not satisfy it", sink(a).count("e1:between"), 0)
+    r.reply("the first vote", post(b, "/wf/APPROVAL/e1/event/vote", "{\"v\":1}"), 200, "sent")
+    r.ok("resumes it", eventually(10_000) { sink(a).count("e1:between") == 1 }, "timed out")
+    r.status("the second vote", post(a, "/wf/APPROVAL/e1/event/vote", "{\"v\":2}"), 200)
+    r.ok("completes it", reaches(a, "APPROVAL/e1", "complete"), status_of(a, "APPROVAL/e1"))
+    let votes = status_of(a, "APPROVAL/e1")
+    r.ok("with both payloads", votes.contains("\"first\":{\"v\":1}") && votes.contains("\"second\":{\"v\":2}") && votes.contains("\"ordered\":true"), votes)
+    r.status("a finished instance takes no events", post(a, "/wf/APPROVAL/e1/event/vote", "3"), 409)
+    let _ = approval(a, "e2", "{\"sleep_ms\":2000}")
+    let _ = reaches(a, "APPROVAL/e2", "waiting")
+    let _ = post(a, "/wf/APPROVAL/e2/event/vote", "\"x\"")
+    let _ = post(a, "/wf/APPROVAL/e2/event/vote", "\"y\"")
+    r.ok("events sent before the wait are kept", reaches(a, "APPROVAL/e2", "complete"), status_of(a, "APPROVAL/e2"))
+    r.ok("oldest first", status_of(a, "APPROVAL/e2").contains("\"first\":\"x\"") && status_of(a, "APPROVAL/e2").contains("\"second\":\"y\""), status_of(a, "APPROVAL/e2"))
+    r.status("a bad event type", post(a, "/wf/APPROVAL/e2/event/no.dots", "1"), 409)
+    let _ = approval(a, "e3", "{\"timeout_ms\":1000}")
+    r.ok("a wait times out", reaches(a, "APPROVAL/e3", "errored") && status_of(a, "APPROVAL/e3").contains("timed out"), status_of(a, "APPROVAL/e3"))
+    let _ = approval(a, "e4", "{\"timeout_ms\":1000,\"catch_timeout\":true}")
+    r.ok("a run can handle the timeout", reaches(a, "APPROVAL/e4", "complete") && status_of(a, "APPROVAL/e4").contains("\"first\":\"default\""), status_of(a, "APPROVAL/e4"))
+    r.num("a suspension is not an error", sink(a).count("e4:caught-other"), 0)
+
+    // Instances asleep while each node dies in turn.
+    for i in 0..6 { let _ = signup(a, "f$i", "{\"name\":\"fay\",\"sleep_ms\":5000}"); let _ = reaches(a, "SIGNUP/f$i", "waiting") }
+    f.kill(1)
+    let done = true
+    for i in 0..6 { if !reaches(b, "SIGNUP/f$i", "complete") { done = false } }
+    r.ok("sleeping instances finish after kill -9", done, status_of(b, "SIGNUP/f0"))
+    let after = sink(b)
+    let once = ""
+    for i in 0..6 { once.push("${after.count("f$i:create-user")}${after.count("f$i:send-email")} ") }
+    r.eq("without running a step again", once, "11 11 11 11 11 11 ")
+}

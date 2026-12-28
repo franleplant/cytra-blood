@@ -1,0 +1,112 @@
+/// Deployments: `cytra deploy` uploads the program, the assets and the migrations, and then
+/// `deploy/current.json`, which every node polls.
+namespace cytra_node
+
+const CURRENT: str = "deploy/current.json"
+
+fn join(dir: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$dir/$path" } }
+
+fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+    let out = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut out) catch { e => fail failed("$path: ${e.kind}") }
+    out
+}
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    read_file(path)?.to_str() catch { _ => fail failed("$path is not utf-8") }
+}
+
+/// Every file below a directory, as paths that start with `/`.
+fn walk(root: str, below: str, mut out: Vec<str>) needs { std.sys.Fs } fails { Fail } {
+    for e in std.sys.Fs.list("$root$below") catch { e => fail failed("$root$below: ${e.kind}") } {
+        let path = "$below/${e.name}"
+        match e.kind {
+            .Dir => walk(root, path, mut out)?
+            .File => out.push(path)
+            _ => fail failed("assets: $root$path is neither a file nor a directory")
+        }
+    }
+}
+
+/// Uploads the application in `dir` and makes it current.
+pub fn deploy(s3: S3, dir: str) -> Deployment needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let source = read_text("$dir/cytra.json")?
+    let config = parse_config(source) catch { e => fail failed("$dir/cytra.json: $e") }
+    let d = Deployment { config: config.clone() }
+    let program = read_file(join(dir, config.main))?
+    d.program = web.hex(std.crypto.sha256(program.view_of()))
+    let _ = s3.put("deploy-blobs/${d.program}", program, .Always) catch { e => fail from_s3(e) }
+    if config.assets is .Some(a) {
+        let root = join(dir, a.directory)
+        let files: Vec<str> = []
+        walk(root, "", mut files)?
+        files.sort()
+        for f in files {
+            match f {
+                "/_redirects" => d.redirects = read_text("$root$f")?
+                "/_headers" => d.headers = read_text("$root$f")?
+                "/.assetsignore" => {}
+                _ => {
+                    let body = read_file("$root$f")?
+                    let digest = web.hex(std.crypto.sha256(body.view_of()))
+                    d.assets.push(Asset { path: f.clone(), digest: digest.clone(), size: body.len(), content_type: content_type(f) })
+                    let _ = s3.put("deploy-assets/$digest", body, .Always) catch { e => fail from_s3(e) }
+                }
+            }
+        }
+        let _ = parse_redirects(d.redirects)?
+        let _ = parse_headers(d.headers)?
+    }
+    for db in config.d1_databases {
+        let root = join(dir, db.migrations_dir)
+        if std.sys.Fs.exists(root) ?? false {
+            let files: Vec<str> = []
+            walk(root, "", mut files)?
+            files.sort()
+            for f in files {
+                if f.ends_with(".sql") {
+                    let sql = read_text("$root$f")?
+                    let _ = statements(sql) catch { e => fail failed("$root$f: ${e.message}") }
+                    d.migrations.push(Migration { database: db.database_name.clone(), name: f[1..f.len()].clone(), sql })
+                }
+            }
+        }
+    }
+    d.version = random_id()
+    let _ = s3.put(CURRENT, json_body(d), .Always) catch { e => fail from_s3(e) }
+    d
+}
+
+fn write_program(path: str, body: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 448)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, body)?
+}
+
+/// Loads the current deployment if it is not the one that runs.
+fn Node.load_deployment(n: Node) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let .Some(b) = n.s3.get(CURRENT) catch { e => fail from_s3(e) } else { return }
+    let d = read_json<Deployment>(b)?
+    if Mutex.with(n.app, { a => a.deployment.version == d.version }) { return }
+    let path = "${n.options.data_dir}/program-${d.program}"
+    if !(std.sys.Fs.exists(path) ?? false) {
+        let .Some(p) = n.s3.get("deploy-blobs/${d.program}") catch { e => fail from_s3(e) } else { fail unavailable("the program is missing from the bucket") }
+        if web.hex(std.crypto.sha256(p.body.view_of())) != d.program { fail unavailable("the program in the bucket is damaged") }
+        write_program("$path.part", p.body.view_of()) catch { e => fail io(e) }
+        std.sys.Fs.rename("$path.part", path) catch { e => fail io(e) }
+    }
+    let app = App { redirects: parse_redirects(d.redirects)?, headers: parse_headers(d.headers)? }
+    for i in 0..d.assets.len() { app.assets.insert(d.assets[i].path.clone(), i) }
+    app.deployment = d
+    let queues: Vec<str> = []
+    for c in app.deployment.config.queues.consumers { queues.push(c.queue.clone()) }
+    let version = app.deployment.version.clone()
+    Mutex.with(n.app, { mut a => std.mem.swap(mut a, mut app) })
+    // Events under way fail; a new process starts with the next one.
+    Mutex.with(n.guest, { mut g => {
+        g.stop()
+        g.program = path
+    } })
+    // A queue may hold messages from before it had a consumer.
+    for q in queues { n.enqueue(.Wake("queue/$q")) }
+    log("running deployment $version")
+}

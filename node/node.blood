@@ -1,0 +1,198 @@
+/// A node: its cells, its lease, the application process and the listeners. Every thread of the
+/// process reads one shared `Node`; what changes sits behind the locks below.
+namespace cytra_node
+
+pub struct Options {
+    id: str
+    data_dir: str
+    /// Where peers reach this node's internal listener.
+    advertise: str
+    ttl_ms: i64 = 10_000
+    guard_ms: i64 = 1_000
+    idle_ms: i64 = 60_000
+    max_cells: u64 = 4096
+    event_timeout_ms: i64 = 30_000
+    /// A cell writes a snapshot of itself after this many segments.
+    snapshot_every: u64 = 256
+}
+
+/// Why a request failed, as an HTTP status and a message.
+@derive(std.Show) pub struct Fail { status: u16, message: str, kind: cytra.ErrorKind = cytra.ErrorKind.Other }
+pub fn unavailable(message: str) -> Fail { Fail { status: 503, message: message.clone() } }
+pub fn failed(message: str) -> Fail { Fail { status: 500, message: message.clone() } }
+pub fn from_s3(e: S3Error) -> Fail { unavailable("storage: $e") }
+
+/// A place for one resident cell.
+pub struct Slot {
+    /// Held for a whole event, so a cell runs one event at a time.
+    gate: std.sync.Semaphore
+    /// Held by the thread that uploads the cell's pending changes.
+    upload: std.sync.Semaphore
+    /// Gets a permit for each thread that waited for an upload, when it ends.
+    uploaded: std.sync.Semaphore
+    /// Held while messages go out to WebSocket clients, to keep their order.
+    out: std.sync.Semaphore
+    body: Mutex<Body>
+    proof: Mutex<Proof>
+}
+
+/// The database of a resident cell. Touched only under the gate, or by a re-entrant event while
+/// the outer one waits for it.
+pub struct Body {
+    key: str = ""
+    /// The open database, or empty: Blood can change a vector element in place, but not an
+    /// option's value.
+    db: Vec<bsqlite.Database>
+    path: str = ""
+    wal: Vec<std.os.Fd>
+    wal_at: u64 = 0
+    /// Identifies this residency to the application process.
+    activation: u64 = 0
+    epoch: u64 = 0
+    /// The last transaction captured from the WAL.
+    txid: u64 = 0
+    in_txn: bool = false
+    alarm: Alarm = Alarm {}
+    /// The alarm as of the last commit.
+    saved: Alarm = Alarm {}
+    /// The deployment whose D1 migrations were checked.
+    migrated: str = ""
+    /// Messages for WebSocket clients, held until the event commits.
+    sends: Vec<Outgoing> = []
+}
+
+pub fn Body.new() -> Body { Body { db: Vec.new_linear<bsqlite.Database>(), wal: Vec.new_linear<std.os.Fd>() } }
+
+@derive(Copy) pub struct Alarm {
+    at: Option<i64> = .None
+    /// Its handler runs now. The row stays until the handler is done, so that a crash repeats it.
+    running: bool = false
+}
+
+/// What the cell still has to make durable, and what it has.
+pub struct Proof {
+    pending: Changes = Changes {}
+    uploading: bool = false
+    /// Threads that wait for the upload that runs.
+    waiting: u64 = 0
+    /// The version of `own.json` under which this node may write.
+    own: str = ""
+    epoch: u64 = 0
+    proven: u64 = 0
+    segments: u64 = 0
+    /// Ownership was lost or could not be proven: nothing more is acknowledged.
+    fenced: bool = false
+    /// The cell's wake hint: what it should be, and what the bucket holds.
+    wake_at: Option<i64> = .None
+    hinted: Option<i64> = .None
+    /// Messages for WebSocket clients, each with the transaction it has to wait for.
+    sends: Vec<(u64, Outgoing)> = []
+}
+
+/// A message for a WebSocket, from a cell. The connection's id names the node that holds it.
+pub struct Outgoing { conn: str, cell: str, body: OutBody }
+pub enum OutBody { Message(cytra.Message), Close { code: u16, reason: str } }
+
+/// Which cells are resident, and where.
+pub struct Registry {
+    slots: Map<str, u64> = Map.new()
+    free: Vec<u64> = []
+    /// How many events use the slot, and when it was last used.
+    pins: Vec<u32> = []
+    used: Vec<i64> = []
+    keys: Vec<str> = []
+    /// Cells this node still owns whose database file is on disk, complete.
+    parked: Map<str, Parked> = Map.new()
+}
+pub struct Parked { own: str, epoch: u64, txid: u64, segments: u64 }
+
+pub struct Node {
+    options: Options
+    /// Changes with every start, so a restarted node does not inherit its own old leases.
+    session: str
+    s3: S3
+    slots: Vec<Slot>
+    registry: Mutex<Registry>
+    /// The peers that own cells this node was asked for.
+    routes: Mutex<Map<str, str>>
+    /// This node may serve until then (Unix milliseconds).
+    lease_until: Atomic<i64>
+    /// The version of this node's lease record.
+    lease_etag: Mutex<str>
+    /// Counts the times that the lease ran out.
+    term: Atomic<u64>
+    peer_key: str
+    app: Mutex<App>
+    /// Bodies of assets by digest, and their total size.
+    assets: Mutex<AssetCache>
+    guest: Mutex<Guest>
+    running: Mutex<Map<u64, i64>>
+    timers: Mutex<std.BTreeMap<str, ()>>
+    timer_wake: std.sync.Semaphore
+    jobs: std.sync.Channel<Job>
+    sockets: Mutex<Sockets>
+    ids: Atomic<u64>
+    peers: Mutex<Vec<PeerConn>>
+    crons: Mutex<i64>
+}
+
+/// An idle connection to a peer's internal listener.
+pub linear struct PeerConn { addr: str, conn: web.Conn }
+
+/// The current deployment.
+pub struct App {
+    deployment: Deployment = Deployment {}
+    assets: Map<str, u64> = Map.new()
+    redirects: Vec<Redirect> = []
+    headers: Vec<HeaderRule> = []
+}
+
+pub enum Job {
+    /// Run the due work of a cell.
+    Wake(str)
+    /// Tell the cell about WebSockets whose node is gone.
+    CheckSockets(str)
+    Snapshot(str)
+    /// Follow the hint that a cell has work due at a time.
+    Sweep { key: str, at: i64 }
+    Cron { cron: str, at_ms: i64 }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+pub fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+pub fn pause(ms: i64) {
+    let never = std.sync.Semaphore.new(0)
+    let _ = never.acquire_timeout(1, std.time.Duration { ns: ms * 1_000_000 })
+}
+
+/// Keeps letters, digits, `_`, `.` and `-`; the rest becomes `=XX`.
+pub fn enc(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("=")
+            web.push_hex(mut out, c)
+        }
+    }
+    out
+}
+pub fn dec(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '=' && i + 2 < s.len() {
+            let hi = std.enc.hex_nibble(s.byte(i + 1)) ?? 0
+            let lo = std.enc.hex_nibble(s.byte(i + 2)) ?? 0
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+

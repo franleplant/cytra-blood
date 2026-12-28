@@ -1,0 +1,229 @@
+/// SQL from the application: what it may run, and how values cross over.
+namespace cytra_node
+
+const MAX_SQL: u64 = 100_000
+
+fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
+
+/// Splits a script into its statements, and refuses what an application may not run: anything
+/// that would end the event's transaction or reach outside the database, and names the node uses.
+pub fn statements(text: str) -> Vec<str> fails { Fail } {
+    if text.len() > MAX_SQL { fail failed("the SQL is longer than $MAX_SQL bytes") }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let words: u64 = 0
+    let trigger = false
+    // Depth of BEGIN and CASE inside a trigger's body, whose `;` do not end the statement.
+    let depth: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '-' && i + 1 < text.len() && text.byte(i + 1) == '-' {
+            while i < text.len() && text.byte(i) != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < text.len() && text.byte(i + 1) == '*' {
+            i = (text.find_from("*/", i + 2) ?? text.len() - 2) + 2
+        } else if c == '\'' || c == '"' || c == '`' || c == '[' {
+            let close = if c == '[' { ']' } else { c }
+            let from = i + 1
+            i += 1
+            while i < text.len() && text.byte(i) != close { i += 1 }
+            if c != '\'' { check_name(text[from..i])? }
+            if words == 0 { words = 1 }
+            i += 1
+        } else if is_word(c) {
+            let from = i
+            while i < text.len() && is_word(text.byte(i)) { i += 1 }
+            let w = text[from..i].clone()
+            check_name(w)?
+            words += 1
+            if words == 1 { check_first(w)? }
+            if words <= 4 && web.header_eq(w, "trigger") { trigger = true }
+            if words <= 3 && (web.header_eq(w, "temp") || web.header_eq(w, "temporary") || web.header_eq(w, "virtual")) {
+                fail not_allowed(w)
+            }
+            if trigger && (web.header_eq(w, "begin") || web.header_eq(w, "case")) { depth += 1 }
+            if trigger && web.header_eq(w, "end") && depth > 0 { depth -= 1 }
+        } else {
+            if c == ';' && depth == 0 {
+                if words > 0 { out.push(text[start..i].clone()) }
+                start = i + 1
+                words = 0
+                trigger = false
+            } else if c > ' ' && words == 0 { words = 1 }
+            i += 1
+        }
+    }
+    if words > 0 { out.push(text[start..text.len()].clone()) }
+    out
+}
+
+fn not_allowed(what: str) -> Fail { failed("not authorized: application SQL cannot use $what") }
+
+fn check_name(name: str) fails { Fail } {
+    if name.len() >= 7 && web.header_eq(name[0..7], "_cytra_") { fail not_allowed("$name") }
+    if web.header_eq(name, "load_extension") { fail not_allowed(name) }
+}
+
+fn check_first(w: str) fails { Fail } {
+    for ok in ["select", "insert", "update", "delete", "replace", "create", "drop", "alter", "with", "values", "explain", "reindex", "analyze"] {
+        if web.header_eq(w, ok) { return }
+    }
+    fail not_allowed(w)
+}
+
+fn to_sql(v: cytra.Value) -> bsqlite.OwnedVal {
+    match v {
+        .Null => .Null
+        .Int(i) => .Int(i)
+        .Real(f) => .Real(f)
+        .Text(s) => bsqlite.OwnedVal.text(s)
+        .Blob(b) => .Blob(b.clone())
+    }
+}
+fn from_sql(v: bsqlite.OwnedVal) -> cytra.Value {
+    match v {
+        .Null => .Null
+        .Int(i) => .Int(i)
+        .Real(f) => .Real(f)
+        .Text(b) => .Text(std.text.from_utf8_slice(b.view_of()) ?? "")
+        .Blob(b) => .Blob(b.clone())
+    }
+}
+
+pub fn blob_of(v: bsqlite.OwnedVal) -> std.bytes.Bytes {
+    match v { .Blob(b) => cytra.owned(b.view_of()), .Text(b) => cytra.owned(b.view_of()), _ => std.bytes.Bytes.new() }
+}
+
+/// Runs one statement of the application, inside the event's transaction.
+pub fn user_sql(mut b: Body, text: str, params: Vec<cytra.Value>) -> cytra.Rows needs { std.sys.Fs } fails { Fail } {
+    let all = statements(text)?
+    if all.len() == 0 { fail failed("empty statement") }
+    if all.len() > 1 { fail failed("one statement per call: the SQL has more than one") }
+    begin(mut b)?
+    run_checked(mut b, all[0], params)?
+}
+
+const MAX_ROWS: u64 = 100_000
+
+fn run_checked(mut b: Body, text: str, params: Vec<cytra.Value>) -> cytra.Rows needs { std.sys.Fs } fails { Fail } {
+    if b.db.len() == 0 { fail unavailable("cell is not resident") }
+    let before = b.db[0].total_changes()
+    let st = b.db[0].prepare(text) catch { e => fail sql(e) }
+    let got = try step_all(mut st, mut b.db[0], params)
+    match move bsqlite.Statement.finish(move st, mut b.db[0]) {
+        .Closed => {}
+        .Failed(e) => if got is .Ok(_) { fail sql(e) }
+        .WrongOwner(stray) => drop_stray(move stray)
+    }
+    let out = got?
+    out.rows_written = (b.db[0].total_changes() - before).to_u64()
+    out.last_row_id = b.db[0].last_insert_rowid()
+    out
+}
+
+fn never(happened: bool) requires !happened {}
+/// Consumes a statement that is not its database's. Every statement here is finished on the
+/// database that prepared it, so this is never called.
+fn drop_stray(move stray: bsqlite.Statement) {
+    let _: () = loop (st: bsqlite.Statement = move stray) {
+        match move bsqlite.Statement.release_closed(move st) {
+            .None => break
+            .Some(again) => { never(true); continue(move again) }
+        }
+    }
+}
+
+fn step_all(mut st: bsqlite.Statement, mut db: bsqlite.Database, params: Vec<cytra.Value>) -> cytra.Rows needs { std.sys.Fs } fails { Fail } {
+    if st.parameter_count().to_u64() != params.len() {
+        fail failed("the statement has ${st.parameter_count()} parameters, but ${params.len()} values were bound")
+    }
+    for i in 0..params.len() { st.bind((i + 1).to_u32(), to_sql(params[i])) catch { e => fail sql(e) } }
+    let out = cytra.Rows {}
+    let width = st.column_count()
+    for c in 0..width { out.columns.push(std.text.from_utf8_slice(st.column_name(c) catch { e => fail sql(e) }) ?? "") }
+    while (st.step(mut db) catch { e => fail sql(e) }) == .Row {
+        if out.rows.len() == MAX_ROWS { fail failed("the statement returns more than $MAX_ROWS rows") }
+        let vals: Vec<cytra.Value> = []
+        for c in 0..width { vals.push(from_sql(st.column(c) catch { e => fail sql(e) })) }
+        out.rows.push(vals)
+    }
+    out
+}
+
+/// `D1_BATCH` and `D1_EXEC` on a database, after the deployment's new migrations.
+fn d1_event(mut b: Body, app: Facts, code: u8, mut r: cytra.wire.Reader, args: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+    if b.migrated != app.version { migrate(mut b, app)? }
+    let out = std.bytes.Bytes.new()
+    match code {
+        cytra.op.D1_BATCH => {
+            let count = r.u32(args) catch { _ => fail malformed() }
+            for _i in 0..count {
+                let text = r.str(args) catch { _ => fail malformed() }
+                let params = cytra.codec.get_values(mut r, args) catch { _ => fail malformed() }
+                cytra.codec.put_rows(mut out, user_sql(mut b, text, params)?)
+            }
+        }
+        cytra.op.D1_EXEC => {
+            let all = statements(r.str(args) catch { _ => fail malformed() })?
+            for one in all { let _ = run_checked(mut b, one, [])? }
+            out.push_u64_le(all.len())
+        }
+        WAKE => {}
+        _ => fail malformed()
+    }
+    out
+}
+
+/// Applies the migrations this database has not seen, by name and in order.
+fn migrate(mut b: Body, app: Facts) needs { std.sys.Fs } fails { Fail } {
+    if app.migrations.len() > 0 {
+        exec(mut b, "CREATE TABLE IF NOT EXISTS _cytra_migrations(name TEXT PRIMARY KEY)")?
+        for m in app.migrations {
+            if query(mut b, "SELECT 1 FROM _cytra_migrations WHERE name = ?", [bsqlite.OwnedVal.text(m.name)])?.len() == 0 {
+                for one in statements(m.sql)? {
+                    let _ = run_checked(mut b, one, []) catch { e => fail failed("migration ${m.name}: ${e.message}") }
+                }
+                let _ = run(mut b, "INSERT INTO _cytra_migrations(name) VALUES (?)", [bsqlite.OwnedVal.text(m.name)])?
+            }
+        }
+    }
+    b.migrated = app.version.clone()
+}
+
+/// A KV namespace is one cell; actors keep their key/value storage in the same table.
+fn kv_event(mut b: Body, code: u8, mut r: cytra.wire.Reader, args: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+    let out = std.bytes.Bytes.new()
+    if code == WAKE { return out }
+    let key = r.str(args) catch { _ => fail malformed() }
+    match code {
+        cytra.op.KV_GET => cytra.wire.put_opt_bytes(mut out, get_kv(mut b, key)?)
+        cytra.op.KV_PUT => put_kv(mut b, key, r.span(args) catch { _ => fail malformed() })?
+        cytra.op.KV_DELETE => { let _ = delete_kv(mut b, key)? }
+        cytra.op.KV_LIST => {
+            let limit = r.u64(args) catch { _ => fail malformed() }
+            let keys: Vec<str> = []
+            for row in list_kv(mut b, "k", key, limit)?.rows { keys.push(row.vals[0].as_str() ?? "") }
+            cytra.wire.put_strs(mut out, keys)
+        }
+        _ => fail malformed()
+    }
+    out
+}
+
+pub fn get_kv(mut b: Body, key: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Fail } {
+    let got = query(mut b, "SELECT v FROM _cytra_kv WHERE k = ?", [bsqlite.OwnedVal.text(key)])?
+    if got.len() == 0 { return .None }
+    .Some(blob_of(got.rows[0].vals[0]))
+}
+pub fn put_kv(mut b: Body, key: str, value: [u8]) needs { std.sys.Fs } fails { Fail } {
+    begin(mut b)?
+    let _ = run(mut b, "INSERT OR REPLACE INTO _cytra_kv(k, v) VALUES (?, ?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.blob(value)])?
+}
+pub fn delete_kv(mut b: Body, key: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    begin(mut b)?
+    run(mut b, "DELETE FROM _cytra_kv WHERE k = ?", [bsqlite.OwnedVal.text(key)])? > 0
+}
+pub fn list_kv(mut b: Body, columns: str, prefix: str, limit: u64) -> bsqlite.RowSet needs { std.sys.Fs } fails { Fail } {
+    query(mut b, "SELECT $columns FROM _cytra_kv WHERE k >= ?1 AND substr(k, 1, length(?1)) = ?1 ORDER BY k LIMIT ?2",
+        [bsqlite.OwnedVal.text(prefix), .Int(std.num.min(limit, 1_000_000).to_i64())])?
+}

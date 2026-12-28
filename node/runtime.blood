@@ -1,0 +1,356 @@
+/// Events on cells: finding the owner, making the cell resident, running the event as one
+/// transaction, and answering only when what it wrote or saw is durable.
+///
+/// A cell's key is its class and name: `actor/<class>/<name>`, `kv/<namespace>`, `d1/<database>`,
+/// `queue/<name>` or `workflow/<name>/<instance>`. Actors run in the application process; the
+/// node runs the others itself.
+namespace cytra_node
+
+const MAX_CHAIN: u64 = 32
+/// How deep an actor may re-enter itself.
+const MAX_NESTED: u64 = 4
+const WAIT_MS: i64 = 30_000
+const MAX_ALARM_RETRIES: i64 = 6
+/// Asks a cell for its due work. The answer is the time of its next alarm, or empty.
+pub const WAKE: u8 = 100
+
+pub fn actor_key(class: str, name: str) -> str { "actor/$class/$name" }
+/// The class and name in an actor's key, or empty strings for another kind of cell.
+pub fn actor_of(key: str) -> (str, str) {
+    if !key.starts_with("actor/") { return ("", "") }
+    let slash = key.find_from("/", 6) ?? key.len()
+    (key[6..slash].clone(), key[slash + 1..key.len()].clone())
+}
+
+enum Placed { Done(std.bytes.Bytes), Remote(str) }
+
+/// Runs an event on a cell, wherever it lives. `chain` are the cells that wait for it.
+pub fn Node.invoke(n: Node, key: str, code: u8, body: [u8], chain: Vec<str>) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    if chain.len() >= MAX_CHAIN { fail failed("actor calls are nested too deep") }
+    let nested: u64 = 0
+    for k in chain { if k == key { nested += 1 } }
+    if nested > MAX_NESTED { fail failed("$key calls itself too deep") }
+    let give_up = now_ms() + WAIT_MS
+    while true {
+        let route = Mutex.with(n.routes, { r => r.get_cloned(key) })
+        let addr = match route {
+            .Some(a) => a
+            .None => match n.place(key, code, body, chain)? {
+                .Done(b) => return b
+                .Remote(a) => {
+                    Mutex.with(n.routes, { mut r => r.insert(key.clone(), a.clone()) })
+                    a
+                }
+            }
+        }
+        let got = n.forward(addr, key, code, body, chain)
+        if got is .Answered(b) { return b.clone() }
+        if got is .Failed(e) { fail e.clone() }
+        Mutex.with(n.routes, { mut r => { let _ = r.remove(key) } })
+        if now_ms() > give_up { fail unavailable("the owner of $key does not answer") }
+        // An owner that died keeps the cell until its lease runs out.
+        if got is .Unreachable { pause(100) }
+    }
+    fail unavailable("unreachable")
+}
+
+/// Runs the event here if this node owns the cell or can take it.
+pub fn Node.place(n: Node, key: str, code: u8, body: [u8], chain: Vec<str>) -> Placed needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let i = n.pin(key)?
+    defer n.unpin(i)
+    let nested = chain.contains(key)
+    if !nested && !n.slots[i].gate.acquire_timeout(1, std.time.Duration { ns: WAIT_MS * 1_000_000 }) {
+        fail unavailable("$key is busy")
+    }
+    let r = try n.run_gated(i, key, code, body, chain, nested)
+    if !nested { n.slots[i].gate.release(1) }
+    match r? {
+        .Remote(a) => .Remote(a)
+        .Ran { answer, upto } => {
+            n.settle(i, key, upto)?
+            // An answer must not leave after another node may have taken the cell. A lease that
+            // ran out and was renewed since has fenced the cell.
+            n.check_lease()?
+            n.slots[i].check(upto)?
+            .Done(answer)
+        }
+    }
+}
+
+pub fn Node.check_lease(n: Node) needs { std.sys.Clock } fails { Fail } {
+    if now_ms() >= n.lease_until.load(.Acquire) { fail unavailable("this node has no lease") }
+}
+
+/// Waits until the transaction is durable, then lets the messages go that waited for it.
+fn Node.settle(n: Node, i: u64, key: str, upto: Point) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let s: view Slot = n.slots[i]
+    n.prove(s, key, upto)?
+    if Mutex.with(s.proof, { p => p.sends.len() }) == 0 { return }
+    s.out.acquire(1)
+    defer s.out.release(1)
+    let ready = Mutex.with(s.proof, { mut p =>
+        let now: Vec<Outgoing> = []
+        let later: Vec<(u64, Outgoing)> = []
+        for x in p.sends { if x.0 <= p.proven { now.push(x.1.clone()) } else { later.push(x.clone()) } }
+        p.sends = later
+        now
+    })
+    for o in ready { n.deliver(o) }
+}
+
+fn Node.pin(n: Node, key: str) -> u64 needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let now = now_ms()
+    for _try in 0..20 {
+        if Mutex.with(n.registry, { mut r => r.pin(key, now) }) is .Some(i) { return i }
+        if !n.evict_idle(now + 1) { pause(10) }
+    }
+    fail unavailable("too many cells are busy on this node")
+}
+
+fn Registry.pin(mut r: Registry, key: str, now: i64) -> Option<u64> {
+    let i = match r.slots.get_cloned(key) {
+        .Some(i) => i
+        .None => {
+            let .Some(i) = (try r.free.pop()).ok() else { return .None }
+            r.slots.insert(key.clone(), i)
+            r.keys[i] = key.clone()
+            i
+        }
+    }
+    r.pins[i] += 1
+    r.used[i] = now
+    .Some(i)
+}
+fn Node.unpin(n: Node, i: u64) { Mutex.with(n.registry, { mut r => r.unpin(i) }) }
+/// A slot whose cell is not resident goes back to the free list with its last user.
+fn Registry.unpin(mut r: Registry, i: u64) { r.pins[i] -= 1 }
+
+/// Moves the cell that was idle for longest out of memory, if it was last used before `before`.
+pub fn Node.evict_idle(n: Node, before: i64) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let pick = Mutex.with(n.registry, { mut r =>
+        let best: Option<u64> = .None
+        let oldest = before
+        r.slots.for_each { _k, i =>
+            if r.pins[i] == 0 && r.used[i] < oldest { oldest = r.used[i]; best = .Some(i) }
+        }
+        if best is .Some(i) { r.pins[i] += 1 }
+        best
+    })
+    let .Some(i) = pick else { return false }
+    let s: view Slot = n.slots[i]
+    if !s.gate.try_acquire_one() { n.unpin(i); return true }
+    let (key, activation, epoch, txid, open) = Mutex.with(s.body, { mut b =>
+        let was = (b.key.clone(), b.activation, b.epoch, b.txid, b.db.len() > 0)
+        b.reset()
+        was
+    })
+    let parked = Mutex.with(s.proof, { mut p =>
+        let complete = open && !p.fenced && p.epoch == epoch && p.proven == txid
+        p.fenced = true
+        if complete { Option.Some(Parked { own: p.own.clone(), epoch, txid, segments: p.segments }) } else { Option<Parked>.None }
+    })
+    Mutex.with(n.registry, { mut r =>
+        if parked is .Some(p) { r.parked.insert(key.clone(), p.clone()) }
+        r.pins[i] -= 1
+        if r.pins[i] == 0 {
+            let name = r.keys[i].clone()
+            let _ = r.slots.remove(name)
+            r.free.push(i)
+        }
+    })
+    s.gate.release(1)
+    if open { n.drop_instance(key, activation) }
+    true
+}
+
+enum Gated { Remote(str), Ran { answer: std.bytes.Bytes, upto: Point } }
+
+fn Node.run_gated(n: Node, i: u64, key: str, code: u8, body: [u8], chain: Vec<str>, nested: bool) -> Gated needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let s: view Slot = n.slots[i]
+    let resident = Mutex.with(s.body, { b => b.db.len() > 0 && b.key == key }) && !Mutex.with(s.proof, { p => p.fenced })
+    if !resident {
+        if nested {
+            // The waiting event runs where the cell lives; this node may not have known where.
+            if n.other_owner(key)? is .Some(a) { return .Remote(a) }
+            fail unavailable("$key left this node during the call")
+        }
+        n.check_lease()?
+        if n.make_resident(s, key)? is .Some(a) { return .Remote(a) }
+        if key.starts_with("actor/") && Mutex.with(s.body, { mut b => query(mut b, "SELECT 1 FROM _cytra_ws LIMIT 1", [])?.len() }) > 0 {
+            n.enqueue(.CheckSockets(key.clone()))
+        }
+    }
+    match try n.run_event(i, key, code, body, chain) {
+        .Ok(answer) => .Ran { answer, upto: n.commit_cell(i, key)? }
+        .Err(e) => {
+            Mutex.with(s.body, { mut b => rollback(mut b) })
+            fail e
+        }
+    }
+}
+
+fn Node.make_resident(n: Node, s: Slot, key: str) -> Option<str> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let term = n.term.load(.Acquire)
+    let remote = n.activate_in(s, key)?
+    if n.term.load(.Acquire) != term {
+        s.fence()
+        fail unavailable("the lease of this node ran out")
+    }
+    remote
+}
+
+fn Node.activate_in(n: Node, s: Slot, key: str) -> Option<str> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    Mutex.with(s.body, { mut b =>
+        b.reset()
+        b.key = key.clone()
+        match try n.activate(s, mut b) {
+            .Ok(remote) => remote
+            .Err(e) => { b.reset(); fail e }
+        }
+    })
+}
+
+struct Committed { upto: Point, moved: Option<i64> }
+fn commit_or_undo(s: Slot, mut b: Body) -> Committed needs { std.sys.Fs } fails { Fail } {
+    let before = b.saved.at
+    let upto = commit(s, mut b) catch { e => {
+        rollback(mut b)
+        s.fence()
+        fail e
+    } }
+    Committed { upto, moved: if b.saved.at != before { b.saved.at } else { Option<i64>.None } }
+}
+
+fn Slot.commit(s: Slot) -> Committed needs { std.sys.Fs } fails { Fail } {
+    Mutex.with(s.body, { mut b => commit_or_undo(s, mut b)? })
+}
+
+/// Commits, and tells the timer about a changed alarm.
+fn Node.commit_cell(n: Node, i: u64, key: str) -> Point needs { std.sys.Fs } fails { Fail } {
+    let c = n.slots[i].commit()?
+    if c.moved is .Some(at) { n.arm(key, at) }
+    c.upto
+}
+/// Nothing more is acknowledged from this residency; the next event starts another.
+fn Slot.fence(s: Slot) { Mutex.with(s.proof, { mut p => { p.fenced = true } }) }
+
+/// Before a call leaves the cell: what was written so far becomes durable, because the other end
+/// may act on it.
+pub fn Node.leave(n: Node, ctx: Ctx) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    if ctx.slot is .Some(i) { n.settle(i, ctx.key, n.commit_cell(i, ctx.key)?)? }
+}
+
+fn Node.run_event(n: Node, i: u64, key: str, code: u8, body: [u8], chain: Vec<str>) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let (class, name) = actor_of(key)
+    if class == "" { return n.node_event(i, key, code, body)? }
+    match code {
+        WAKE => n.run_alarm(i, key, class, name, chain)?
+        cytra.op.EV_WS_MESSAGE => if n.has_socket(i, body, false)? { n.run_actor(i, key, class, name, code, body, chain)? } else { cytra.done() }
+        // The handler can still read the connection's tags and attachment.
+        cytra.op.EV_WS_CLOSE => if n.has_socket(i, body, false)? {
+            let _ = n.run_actor(i, key, class, name, code, body, chain)?
+            let _ = n.has_socket(i, body, true)?
+            cytra.done()
+        } else { cytra.done() }
+        SOCKETS => n.socket_ids(i)?
+        _ => n.run_actor(i, key, class, name, code, body, chain)?
+    }
+}
+
+fn Node.run_actor(n: Node, i: u64, key: str, class: str, name: str, code: u8, body: [u8], chain: Vec<str>) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let event = std.bytes.Bytes.with_capacity(body.len() + class.len() + name.len() + 16)
+    event.push_u64_le(Mutex.with(n.slots[i].body, { b => b.activation }))
+    cytra.wire.put_str(mut event, class)
+    cytra.wire.put_str(mut event, name)
+    let from = event.len()
+    event.push_bytes(body)
+    let ctx = Ctx { key: key.clone(), slot: .Some(i), chain: chain.clone() }
+    ctx.chain.push(key.clone())
+    let out = n.run_app(mut ctx, code, event.view_of())?
+    if !ctx.accepted { return out }
+    // Tells the node that holds the client's connection which cell its messages are for.
+    let r = cytra.wire.Reader {}
+    let answer = cytra.codec.get_response(mut r, out.view_of()) catch { _ => fail failed("malformed response") }
+    answer.headers.push(cytra.Header { name: CELL_HEADER, value: key.clone() })
+    cytra.reply(answer)
+}
+
+/// The alarm stays set while its handler runs. A handler that fails runs again later, at most
+/// `MAX_ALARM_RETRIES` times.
+fn Node.run_alarm(n: Node, i: u64, key: str, class: str, name: str, chain: Vec<str>) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let s: view Slot = n.slots[i]
+    let now = now_ms()
+    let due = Mutex.with(s.body, { mut b =>
+        let due = b.alarm.at is .Some(at) && at <= now
+        if due { b.alarm.running = true; b.saved.running = true }
+        due
+    })
+    if due {
+        let empty = std.bytes.Bytes.new()
+        match try n.run_actor(i, key, class, name, cytra.op.EV_ALARM, empty.view_of(), chain) {
+            .Ok(_) => Mutex.with(s.body, { mut b => if b.alarm.running { set_alarm(mut b, .None)? } })
+            .Err(e) => {
+                log("alarm of $key failed: ${e.message}")
+                Mutex.with(s.body, { mut b =>
+                    rollback(mut b)
+                    if b.alarm.running {
+                        let tries = int_at(query(mut b, "SELECT retries FROM _cytra_alarm WHERE id = 1", [])?, 0) ?? 0
+                        if tries >= MAX_ALARM_RETRIES {
+                            set_alarm(mut b, .None)?
+                        } else {
+                            let at = now_ms() + (1000i64 << tries)
+                            set_alarm(mut b, .Some(at))?
+                            let _ = run(mut b, "UPDATE _cytra_alarm SET retries = ? WHERE id = 1", [.Int(tries + 1)])?
+                        }
+                    }
+                })
+            }
+        }
+    }
+    alarm_answer(Mutex.with(s.body, { b => b.alarm.at }))
+}
+
+pub fn alarm_answer(at: Option<i64>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if at is .Some(ms) { cytra.wire.put_i64(mut b, ms) }
+    b
+}
+
+/// An event for a cell the node runs itself.
+fn Node.node_event(n: Node, i: u64, key: str, code: u8, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+    let slash = key.find("/") ?? key.len()
+    let kind = key[0..slash].clone()
+    let name = key[slash + 1..key.len()].clone()
+    let app = Mutex.with(n.app, { a => a.facts_for(kind, name) })
+    let now = now_ms()
+    Mutex.with(n.slots[i].body, { mut b =>
+        begin(mut b)?
+        let r = cytra.wire.Reader {}
+        match kind {
+            "kv" => kv_event(mut b, code, mut r, body)?
+            "d1" => d1_event(mut b, app, code, mut r, body)?
+            "queue" => queue_event(mut b, app, code, mut r, body, now)?
+            "workflow" => workflow_event(mut b, app, name, code, mut r, body, now)?
+            _ => fail failed("no such cell: $key")
+        }
+    })
+}
+
+/// What a cell of the node needs to know of the deployment.
+pub struct Facts { version: str, consumer: Option<Consumer> = .None, class: Option<str> = .None, migrations: Vec<Migration> = [] }
+
+fn App.facts_for(a: App, kind: str, name: str) -> Facts {
+    let f = Facts { version: a.deployment.version.clone() }
+    match kind {
+        "queue" => for c in a.deployment.config.queues.consumers { if c.queue == name { f.consumer = .Some(c.clone()) } }
+        "workflow" => {
+            let slash = name.find("/") ?? name.len()
+            for w in a.deployment.config.workflows { if w.name.eq(name[0..slash]) { f.class = .Some(w.class_name.clone()) } }
+        }
+        "d1" => for m in a.deployment.migrations { if m.database == name { f.migrations.push(m.clone()) } }
+        _ => {}
+    }
+    f
+}
+
+pub fn malformed() -> Fail { failed("malformed message") }
