@@ -1,0 +1,28 @@
+namespace web
+
+test "a request and its response survive the wire" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        let client = Conn.new(move a)
+        defer Conn.close(move client)
+        let server = Conn.new(move b)
+        defer Conn.close(move server)
+        let q = Request { method: "POST", url: "/x?y=1" }
+        q.push_header("X-A", "b")
+        q.body.push_str("hello")
+        client.write_request("h", q)?
+        client.write_request("h", Request {})?
+        let got = server.read_request()?
+        assert got.msg.method == "POST"
+        assert got.msg.url == "/x?y=1"
+        assert (got.msg.header("x-a") ?? "") == "b"
+        assert got.msg.body.to_str()? == "hello"
+        assert server.read_request()?.msg.url == "/"
+        server.write_response(Response.text(404, "nope"), false, 0, false)?
+        let r = client.read_response(false)?
+        assert r.msg.status == 404
+        assert r.msg.body.to_str()? == "nope"
+        std.sys.Net.send(server.fd, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")?
+        assert client.read_response(false)?.msg.body.to_str()? == "abcde"
+    }
+}

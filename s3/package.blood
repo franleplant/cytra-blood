@@ -1,0 +1,8 @@
+Package {
+    name: "local_s3"
+    version: "0.1.0"
+    entry: "local_s3.main"
+    deps: [
+        Dep { name: "web", caps: [.Net] }
+    ]
+}

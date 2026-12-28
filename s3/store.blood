@@ -1,0 +1,278 @@
+/// The object store behind the local S3 server: one file per object, committed by a rename, with
+/// an in-memory index per bucket. Conditional writes are atomic because every request on a key
+/// holds that key's stripe across the check and the write.
+namespace local_s3
+
+pub struct Meta { etag: str, size: u64, modified_ms: i64 }
+pub struct Object { meta: Meta, body: std.bytes.Bytes }
+
+@derive(std.Show) pub enum Error { NoBucket, NoKey, Precondition, BadRange, Io(str), Bad(str) }
+
+struct Bucket { name: str, objects: std.BTreeMap<str, Meta> = std.BTreeMap.new() }
+
+pub struct Store {
+    root: str
+    /// Object bodies stay in memory and nothing survives the process.
+    memory: bool
+    index: Mutex<Vec<Bucket>>
+    stripes: Vec<Mutex<Map<str, std.bytes.Bytes>>>
+    seq: Atomic<u64>
+}
+
+fn slot(buckets: Vec<Bucket>, name: str) -> Option<u64> { buckets.find_index { b => b.name == name } }
+
+pub enum Condition { Always, Absent, Match(str) }
+
+const STRIPES: u64 = 256
+const MAGIC: str = "CB3\n"
+
+fn file_name(key: str) -> str {
+    let out = "o"
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            out.push(key[i..i + 1])
+        } else {
+            out.push("%")
+            push_hex(mut out, c)
+        }
+    }
+    out
+}
+
+fn push_hex(mut out: str, b: u8) {
+    let two = std.bytes.Bytes.with_capacity(2)
+    two.push_byte(std.enc.hex_digit_lower(b.to_u64() / 16))
+    two.push_byte(std.enc.hex_digit_lower(b.to_u64() % 16))
+    out.push(two.to_str() ?? "00")
+}
+
+pub fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { push_hex(mut out, b) }
+    out
+}
+
+/// File names longer than the file system takes are replaced by the key's digest: the key itself is
+/// stored in the file, so nothing depends on decoding the name.
+fn path(s: Store, bucket: str, key: str) -> str {
+    let name = file_name(key)
+    if name.len() > 200 { name = "h${hex(std.crypto.sha256(key))}" }
+    "${s.root}/$bucket/$name"
+}
+
+fn stripe(bucket: str, key: str) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    for i in 0..bucket.len() { h = (h ^ bucket.byte(i).to_u64()).wrapping_mul(1_099_511_628_211) }
+    for i in 0..key.len() { h = (h ^ key.byte(i).to_u64()).wrapping_mul(1_099_511_628_211) }
+    (h >> 20) % STRIPES
+}
+
+fn io(e: std.sys.IoError) -> Error { Error.Io("$e") }
+
+pub fn Store.open(root: str, memory: bool) -> Store needs { std.sys.Fs } fails { Error } {
+    let stripes = Vec.new_linear<Mutex<Map<str, std.bytes.Bytes>>>()
+    for i in 0..STRIPES { stripes.push_linear(Mutex.new(Map.new())) }
+    let s = Store { root: root.clone(), memory, index: Mutex.new([]), stripes: move stripes, seq: Atomic.new(0) }
+    if !memory {
+        errdefer Store.close(move s)
+        s.load()?
+    }
+    s
+}
+
+pub fn Store.close(move s: Store) {
+    let Store { root, memory, index, stripes, seq } = move s
+    let _ = Mutex.into_inner(move index)
+    stripes.drain_with({ move m => { let _ = Mutex.into_inner(move m) } })
+}
+
+fn Store.load(s: Store) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(s.root) catch { e => fail io(e) }
+    for b in std.sys.Fs.list(s.root) catch { e => fail io(e) } {
+        s.create_bucket(b.name)?
+        let dir = "${s.root}/${b.name}"
+        for f in std.sys.Fs.list(dir) catch { e => fail io(e) } {
+            let p = "$dir/${f.name}"
+            if f.name.starts_with("tmp") {
+                std.sys.Fs.remove(p) catch { e => fail io(e) }
+            } else {
+                let raw = std.sys.Fs.read(p) catch { e => fail io(e) }
+                let (key, o) = decode_file(raw.view_of())?
+                let Object { meta, body } = move o
+                s.put_index(b.name, key, meta)
+            }
+        }
+    }
+}
+
+pub fn Store.create_bucket(s: Store, bucket: str) needs { std.sys.Fs } fails { Error } {
+    if !s.memory { std.sys.Fs.make_dir_all("${s.root}/$bucket") catch { e => fail io(e) } }
+    Mutex.with(s.index, { mut m =>
+        if slot(m, bucket) is .None { m.push(Bucket { name: bucket.clone() }) }
+    })
+}
+
+fn Store.put_index(s: Store, bucket: str, key: str, meta: Meta) {
+    Mutex.with(s.index, { mut m =>
+        if slot(m, bucket) is .Some(i) { m[i].objects.insert(key.clone(), meta.clone()) }
+    })
+}
+
+fn encode_file(key: str, meta: Meta, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + key.len() + 64)
+    out.push_str(MAGIC)
+    out.push_u32_le(key.len().to_u32())
+    out.push_str(key)
+    out.push_u64_le(meta.modified_ms.to_u64())
+    out.push_bytes(body)
+    out
+}
+
+fn le(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v | (b[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+fn decode_file(raw: [u8]) -> (str, Object) fails { Error } {
+    if raw.len() < 16 || !raw[0..4].eq(std.bytes.of_str(MAGIC).view_of()) { fail Error.Bad("object file") }
+    let n = le(raw, 4, 4)
+    if raw.len() < 16 + n { fail Error.Bad("object file") }
+    let key = std.text.from_utf8_slice(raw[8..8 + n]) catch { std.Malformed { .. } => fail Error.Bad("object key") }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(raw[16 + n..raw.len()])
+    let meta = Meta { etag: etag_of(body.view_of()), size: body.len(), modified_ms: le(raw, 8 + n, 8).to_i64() }
+    (key, Object { meta, body })
+}
+
+fn etag_of(body: [u8]) -> str { "\"${hex(std.crypto.md5(body))}\"" }
+
+/// The object's metadata, or why there is none.
+pub fn Store.head(s: Store, bucket: str, key: str) -> Meta fails { Error } {
+    Mutex.with(s.index, { m =>
+        match slot(m, bucket) {
+            .Some(i) => m[i].objects.get_cloned(key)
+            .None => fail Error.NoBucket
+        }
+    }) ?? fail Error.NoKey
+}
+
+pub fn Store.put(s: Store, bucket: str, key: str, body: [u8], cond: Condition) -> Meta needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let etag = etag_of(body)
+    Mutex.with(s.stripes[stripe(bucket, key)], { mut held =>
+        let old: Option<Meta> = try { .Some(s.head(bucket, key)?) } catch { Error.NoKey => .None, e => fail e }
+        match cond {
+            .Always => {}
+            .Absent => if old is .Some(_) { fail Error.Precondition }
+            .Match(want) => match old {
+                .Some(m) => if m.etag != want { fail Error.Precondition }
+                .None => fail Error.NoKey
+            }
+        }
+        let meta = Meta { etag: etag.clone(), size: body.len(), modified_ms: std.sys.Clock.wall().ns / 1_000_000 }
+        if s.memory {
+            let copy = std.bytes.Bytes.with_capacity(body.len())
+            copy.push_bytes(body)
+            held.insert("$bucket/$key", copy)
+        } else {
+            let tmp = "${s.root}/$bucket/tmp${s.seq.fetch_add(1, .Relaxed)}"
+            commit(tmp, path(s, bucket, key), encode_file(key, meta, body)) catch { e => fail io(e) }
+        }
+        s.put_index(bucket, key, meta)
+        meta
+    })
+}
+
+fn commit(tmp: str, path: str, raw: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    {
+        let fd = std.sys.Fs.open(tmp, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, raw.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename(tmp, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+}
+
+pub fn Store.get(s: Store, bucket: str, key: str) -> Object needs { std.sys.Fs } fails { Error } {
+    Mutex.with(s.stripes[stripe(bucket, key)], { held =>
+        let meta = s.head(bucket, key)?
+        if s.memory {
+            let .Some(b) = held.get_cloned("$bucket/$key") else { fail Error.NoKey }
+            Object { meta, body: b }
+        } else {
+            let raw = std.sys.Fs.read(path(s, bucket, key)) catch { e => fail io(e) }
+            let (_, o) = decode_file(raw.view_of())?
+            o
+        }
+    })
+}
+
+/// Deleting an absent key succeeds, as on S3.
+pub fn Store.delete(s: Store, bucket: str, key: str) needs { std.sys.Fs } fails { Error } {
+    Mutex.with(s.stripes[stripe(bucket, key)], { mut held =>
+        let had = try { let _ = s.head(bucket, key)?; true } catch { Error.NoKey => false, e => fail e }
+        if had {
+            if s.memory {
+                let _ = held.remove("$bucket/$key")
+            } else {
+                std.sys.Fs.remove(path(s, bucket, key)) catch { e => fail io(e) }
+            }
+            Mutex.with(s.index, { mut m =>
+                if slot(m, bucket) is .Some(i) { let _ = m[i].objects.remove(key) }
+            })
+        }
+    })
+}
+
+pub struct Listing { keys: Vec<(str, Meta)>, prefixes: Vec<str>, next: Option<str> }
+
+/// Keys after `after` that start with `prefix`, in byte order. With a delimiter, keys that contain
+/// it past the prefix are rolled up into common prefixes.
+pub fn Store.list(s: Store, bucket: str, prefix: str, delimiter: str, after: str, max: u64) -> Listing fails { Error } {
+    Mutex.with(s.index, { m =>
+        let .Some(at) = slot(m, bucket) else { fail Error.NoBucket }
+        let out = Listing { keys: [], prefixes: [], next: .None }
+        let last = ""
+        let lo: std.Bound<str> = if after > prefix { .Excluded(after.clone()) } else { .Included(prefix.clone()) }
+        // for_each_range has no early exit, so take one page of keys at a time.
+        let hi: std.Bound<str> = if upper(prefix) is .Some(u) { .Excluded(u) } else { .Unbounded }
+        m[at].objects.for_each_range(lo, hi) { k, meta =>
+            if out.next is .None {
+                let group = ""
+                if delimiter.len() > 0 {
+                    let at = k.find_from(delimiter, prefix.len()) ?? std.u64.MAX
+                    if at != std.u64.MAX { group = k[0..at + delimiter.len()].clone() }
+                }
+                let seen = group.len() > 0 && (after.starts_with(group) || (out.prefixes.len() > 0 && out.prefixes[out.prefixes.len() - 1] == group))
+                if seen {
+                    last = k.clone()
+                } else if out.keys.len() + out.prefixes.len() == max {
+                    out.next = .Some(last.clone())
+                } else {
+                    if group.len() > 0 { out.prefixes.push(group) } else { out.keys.push((k.clone(), meta.clone())) }
+                    last = k.clone()
+                }
+            }
+        }
+        out
+    })
+}
+
+/// The first string after every string that starts with `prefix`.
+fn upper(prefix: str) -> Option<str> {
+    let n = prefix.len()
+    while n > 0 {
+        let c = prefix.byte(n - 1)
+        if c < 127 {
+            let b = std.bytes.Bytes.new()
+            b.push_str(prefix[0..n - 1])
+            b.push_byte(c + 1)
+            return .Some(b.to_str() ?? "")
+        }
+        // A multi-byte character: scanning to the end is correct, only slower.
+        return .None
+    }
+    .None
+}

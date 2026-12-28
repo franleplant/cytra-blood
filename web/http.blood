@@ -1,0 +1,340 @@
+/// A small blocking HTTP/1.1 implementation: one thread serves one connection.
+/// Bodies are buffered, up to `MAX_BODY`.
+namespace web
+
+pub const MAX_BODY: u64 = 67_108_864
+const MAX_HEAD: u64 = 65_536
+const READ_CHUNK: u64 = 65_536
+
+@derive(std.Show) pub enum Error {
+    Io(str)
+    Bad(str)
+    TooLarge
+    Closed
+}
+
+pub struct Header { name: str, value: str }
+
+pub struct Request {
+    method: str = "GET"
+    /// Path plus query.
+    url: str = "/"
+    headers: Vec<Header> = []
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub struct Response {
+    status: u16 = 200
+    headers: Vec<Header> = []
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A connection with the bytes received but not yet consumed.
+pub linear struct Conn { fd: std.os.Fd, rx: std.bytes.Bytes, at: u64, tx: std.bytes.Bytes }
+
+pub fn Conn.new(move fd: std.os.Fd) -> Conn {
+    Conn { fd: move fd, rx: std.bytes.Bytes.with_capacity(4096), at: 0, tx: std.bytes.Bytes.with_capacity(1024) }
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, rx, at, tx } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Gives the socket back, with any bytes read past the last message.
+pub fn Conn.into_parts(move c: Conn) -> (std.os.Fd, std.bytes.Bytes) {
+    let Conn { fd, rx, at, tx } = move c
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(rx.view_of()[at..rx.len()])
+    (move fd, rest)
+}
+
+pub fn header_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+pub fn find_header(hs: Vec<Header>, name: str) -> Option<str> {
+    for h in hs {
+        if header_eq(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+pub fn Request.header(r: Request, name: str) -> Option<str> { find_header(r.headers, name) }
+pub fn Response.header(r: Response, name: str) -> Option<str> { find_header(r.headers, name) }
+
+pub fn Request.push_header(mut r: Request, name: str, value: str) {
+    r.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+pub fn Response.push_header(mut r: Response, name: str, value: str) {
+    r.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn Response.text(status: u16, body: str) -> Response {
+    let b = std.bytes.Bytes.with_capacity(body.len())
+    b.push_str(body)
+    Response { status, headers: [Header { name: "content-type", value: "text/plain; charset=utf-8" }], body: b }
+}
+
+fn fill(mut c: Conn) -> u64 needs { std.sys.Net } fails { Error } {
+    if c.at > 0 && c.at == c.rx.len() {
+        c.rx.clear()
+        c.at = 0
+    }
+    try { std.sys.Net.recv_upto(c.fd, mut c.rx, READ_CHUNK)? } catch { std.sys.IoError { kind, .. } => fail Error.Io("$kind") }
+}
+
+/// Reads up to the blank line and returns its end, relative to the buffer.
+fn read_head(mut c: Conn) -> u64 needs { std.sys.Net } fails { Error } {
+    let scan: u64 = c.at
+    while true {
+        let v = c.rx.view_of()
+        let n = v.len()
+        let i: u64 = scan
+        while i + 3 < n {
+            if v[i] == '\r' && v[i + 1] == '\n' && v[i + 2] == '\r' && v[i + 3] == '\n' { return i + 4 }
+            i += 1
+        }
+        scan = i
+        if n - c.at > MAX_HEAD { fail Error.TooLarge }
+        let before = c.at
+        let got = fill(mut c)?
+        if got == 0 {
+            if c.at == c.rx.len() { fail Error.Closed }
+            fail Error.Bad("eof in head")
+        }
+        if c.at != before { scan = 0 }
+    }
+    0
+}
+
+struct Head { first: str, headers: Vec<Header>, length: Option<u64>, chunked: bool, close: bool }
+
+fn parse_head(raw: [u8]) -> Head fails { Error } {
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail Error.Bad("head is not utf-8") }
+    let h = Head { first: "", headers: [], length: .None, chunked: false, close: false }
+    let pos: u64 = 0
+    let first = true
+    while pos < text.len() {
+        let end = text.find_from("\r\n", pos) ?? text.len()
+        if end == pos { break }
+        let line = text[pos..end]
+        if first {
+            h.first = line.clone()
+            first = false
+        } else {
+            let colon = line.find(":") catch { NotFound => fail Error.Bad("header line") }
+            let name = line[0..colon].clone()
+            let value = line[colon + 1..line.len()].trim().clone()
+            if header_eq(name, "content-length") {
+                h.length = .Some(std.num.parse_u64(value) catch { _ => fail Error.Bad("content-length") })
+            } else if header_eq(name, "transfer-encoding") {
+                h.chunked = header_eq(value, "chunked")
+            } else if header_eq(name, "connection") && header_eq(value, "close") {
+                h.close = true
+            }
+            h.headers.push(Header { name, value })
+        }
+        pos = end + 2
+    }
+    h
+}
+
+fn take(mut c: Conn, n: u64, mut out: std.bytes.Bytes) needs { std.sys.Net } fails { Error } {
+    let left = n
+    while left > 0 {
+        let have = c.rx.len() - c.at
+        if have == 0 {
+            if fill(mut c)? == 0 { fail Error.Bad("eof in body") }
+        } else {
+            let k = std.num.min(have, left)
+            out.push_bytes(c.rx.view_of()[c.at..c.at + k])
+            c.at += k
+            left -= k
+        }
+    }
+}
+
+fn read_line(mut c: Conn) -> str needs { std.sys.Net } fails { Error } {
+    let line = std.bytes.Bytes.new()
+    while true {
+        take(mut c, 1, mut line)?
+        let n = line.len()
+        if n >= 2 && line.view_of()[n - 2] == '\r' && line.view_of()[n - 1] == '\n' {
+            return std.text.from_utf8_slice(line.view_of()[0..n - 2]) catch { std.Malformed { .. } => fail Error.Bad("line") }
+        }
+        if n > 4096 { fail Error.TooLarge }
+    }
+    ""
+}
+
+fn parse_hex(s: str) -> u64 fails { Error } {
+    let v: u64 = 0
+    let any = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ';' { break }
+        let .Some(d) = std.enc.hex_nibble(c) else { fail Error.Bad("chunk size") }
+        if v > MAX_BODY { fail Error.TooLarge }
+        v = v * 16 + d.to_u64()
+        any = true
+    }
+    if !any { fail Error.Bad("chunk size") }
+    v
+}
+
+fn read_body(mut c: Conn, h: Head, to_eof: bool) -> std.bytes.Bytes needs { std.sys.Net } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    if h.chunked {
+        while true {
+            let n = parse_hex(read_line(mut c)?)?
+            if n + out.len() > MAX_BODY { fail Error.TooLarge }
+            if n == 0 {
+                while read_line(mut c)?.len() > 0 {}
+                break
+            }
+            take(mut c, n, mut out)?
+            let _ = read_line(mut c)?
+        }
+    } else if h.length is .Some(n) {
+        if n > MAX_BODY { fail Error.TooLarge }
+        take(mut c, n, mut out)?
+    } else if to_eof {
+        while true {
+            let have = c.rx.len() - c.at
+            if have > 0 { take(mut c, have, mut out)? }
+            if out.len() > MAX_BODY { fail Error.TooLarge }
+            if fill(mut c)? == 0 { break }
+        }
+    }
+    out
+}
+
+/// Whether the peer asked to close the connection after this message.
+pub struct Received<T> { msg: T, close: bool }
+
+/// The next request; fails `Closed` when the client is done.
+pub fn Conn.read_request(mut c: Conn) -> Received<Request> needs { std.sys.Net } fails { Error } {
+    let end = read_head(mut c)?
+    let h = parse_head(c.rx.view_of()[c.at..end])?
+    c.at = end
+    let sp1 = h.first.find(" ") catch { NotFound => fail Error.Bad("request line") }
+    let sp2 = h.first.find_from(" ", sp1 + 1) catch { NotFound => fail Error.Bad("request line") }
+    let method = h.first[0..sp1].clone()
+    let url = h.first[sp1 + 1..sp2].clone()
+    if find_header(h.headers, "expect") is .Some(_) {
+        send(c, "HTTP/1.1 100 Continue\r\n\r\n")?
+    }
+    let body = read_body(mut c, h, false)?
+    let close = h.close || h.first.ends_with("1.0")
+    let Head { first, headers, length, chunked, close: _ } = move h
+    Received { msg: Request { method, url, headers, body }, close }
+}
+
+pub fn Conn.read_response(mut c: Conn, head_only: bool) -> Received<Response> needs { std.sys.Net } fails { Error } {
+    let end = read_head(mut c)?
+    let h = parse_head(c.rx.view_of()[c.at..end])?
+    c.at = end
+    if h.first.len() < 12 { fail Error.Bad("status line") }
+    let status = (std.num.parse_u64(h.first[9..12]) catch { _ => fail Error.Bad("status line") }).to_u16()
+    let bodyless = head_only || status == 204 || status == 304 || status < 200
+    let body = if bodyless { std.bytes.Bytes.new() } else { read_body(mut c, h, true)? }
+    let close = h.close || (!bodyless && !h.chunked && h.length is .None)
+    let Head { first, headers, length, chunked, close: _ } = move h
+    Received { msg: Response { status, headers, body }, close }
+}
+
+fn send(c: Conn, bytes: [u8]) needs { std.sys.Net } fails { Error } {
+    try { std.sys.Net.send(c.fd, bytes)? } catch { std.sys.IoError { kind, .. } => fail Error.Io("$kind") }
+}
+
+fn framing(name: str) -> bool {
+    header_eq(name, "content-length") || header_eq(name, "transfer-encoding") || header_eq(name, "connection")
+}
+
+fn clean(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0 { return false }
+    }
+    true
+}
+
+fn put_headers(mut tx: std.bytes.Bytes, hs: Vec<Header>, keep_framing: bool) {
+    for h in hs {
+        if (keep_framing || !framing(h.name)) && clean(h.name) && clean(h.value) {
+            tx.push_str(h.name)
+            tx.push_str(": ")
+            tx.push_str(h.value)
+            tx.push_str("\r\n")
+        }
+    }
+}
+
+fn flush(mut c: Conn, body: [u8]) needs { std.sys.Net } fails { Error } {
+    if body.len() <= 65536 {
+        c.tx.push_bytes(body)
+        send(c, c.tx.view_of())?
+    } else {
+        send(c, c.tx.view_of())?
+        send(c, body)?
+    }
+}
+
+pub fn reason(status: u16) -> str {
+    match status {
+        101 => "Switching Protocols", 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content",
+        206 => "Partial Content", 301 => "Moved Permanently", 302 => "Found", 304 => "Not Modified",
+        307 => "Temporary Redirect", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 409 => "Conflict", 412 => "Precondition Failed",
+        413 => "Payload Too Large", 416 => "Range Not Satisfiable", 500 => "Internal Server Error",
+        501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "Status"
+    }
+}
+
+/// Sends a response. `head_only` answers a HEAD request: `length` is then what GET would send.
+pub fn Conn.write_response(mut c: Conn, r: Response, head_only: bool, length: u64, close: bool) needs { std.sys.Net } fails { Error } {
+    c.tx.clear()
+    c.tx.push_str("HTTP/1.1 ")
+    c.tx.push_u64(r.status.to_u64())
+    c.tx.push_str(" ")
+    c.tx.push_str(reason(r.status))
+    c.tx.push_str("\r\n")
+    put_headers(mut c.tx, r.headers, r.status == 101)
+    if r.status != 101 && r.status != 204 && r.status != 304 {
+        c.tx.push_str("content-length: ")
+        c.tx.push_u64(if head_only { length } else { r.body.len() })
+        c.tx.push_str("\r\n")
+    }
+    if close { c.tx.push_str("connection: close\r\n") }
+    c.tx.push_str("\r\n")
+    let empty = std.bytes.Bytes.new()
+    flush(mut c, if head_only || r.status == 204 || r.status == 304 { empty.view_of() } else { r.body.view_of() })?
+}
+
+pub fn Conn.write_request(mut c: Conn, host: str, r: Request) needs { std.sys.Net } fails { Error } {
+    if !clean(r.method) || !clean(r.url) || r.url.contains(" ") { fail Error.Bad("request target") }
+    c.tx.clear()
+    c.tx.push_str(r.method)
+    c.tx.push_str(" ")
+    c.tx.push_str(r.url)
+    c.tx.push_str(" HTTP/1.1\r\n")
+    if find_header(r.headers, "host") is .None {
+        c.tx.push_str("host: ")
+        c.tx.push_str(host)
+        c.tx.push_str("\r\n")
+    }
+    put_headers(mut c.tx, r.headers, find_header(r.headers, "upgrade") is .Some(_))
+    if r.body.len() > 0 || r.method.eq("PUT") || r.method.eq("POST") {
+        c.tx.push_str("content-length: ")
+        c.tx.push_u64(r.body.len())
+        c.tx.push_str("\r\n")
+    }
+    c.tx.push_str("\r\n")
+    flush(mut c, r.body.view_of())?
+}
