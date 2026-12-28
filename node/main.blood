@@ -5,8 +5,9 @@
 ///   cytra cells
 ///   cytra sandbox SOCKET MODULE LIMIT_MS     (started by a node, to run the application)
 ///
-/// The bucket comes from the environment: CYTRA_BUCKET (`s3://name`), CYTRA_ENDPOINT, CYTRA_REGION,
-/// AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+/// The bucket comes from the environment: CYTRA_BUCKET (`s3://name`), CYTRA_ENDPOINT (Amazon S3 by
+/// default), CYTRA_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN.
+/// SSL_CERT_FILE names a PEM file of certificate authorities to trust instead of the system's.
 namespace cytra_node
 
 fn flag(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -19,11 +20,15 @@ fn flag(name: str, fallback: str) -> str needs { std.sys.Env } {
 fn var(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? fallback.clone() }
 fn var_ms(name: str, fallback: i64) -> i64 needs { std.sys.Env } { std.num.parse_i64(var(name, "")) ?? fallback }
 
-fn open_bucket() -> S3 needs { std.sys.Env, std.sys.Dns } fails { S3Error } {
+fn open_bucket() -> S3 needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { S3Error } {
     let bucket = var("CYTRA_BUCKET", "")
     if bucket.starts_with("s3://") { bucket = bucket[5..bucket.len()].clone() }
     if bucket == "" { fail S3Error.Io("CYTRA_BUCKET is not set") }
-    S3.open(var("CYTRA_ENDPOINT", ""), bucket, var("CYTRA_REGION", "us-east-1"), var("AWS_ACCESS_KEY_ID", ""), var("AWS_SECRET_ACCESS_KEY", ""))?
+    let account = Account {
+        endpoint: var("CYTRA_ENDPOINT", ""), bucket, zone: var("CYTRA_REGION", "us-east-1"),
+        access: var("AWS_ACCESS_KEY_ID", ""), secret: var("AWS_SECRET_ACCESS_KEY", ""), token: var("AWS_SESSION_TOKEN", "")
+    }
+    S3.open(account, load_roots(var("SSL_CERT_FILE", ""))?)?
 }
 
 /// The key that peers sign with. The first node of a fleet makes it.
@@ -195,7 +200,7 @@ fn run_node(move s3: S3, options: Options) needs { std.sys.Env, std.sys.Net, std
 }
 
 /// Lists the cells and the nodes that own them.
-fn list_cells(s3: S3) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Fail } {
+fn list_cells(s3: S3) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Dns, std.sys.Random } fails { Fail } {
     for k in s3.list("cells/", std.u64.MAX) catch { e => fail from_s3(e) } {
         if k.ends_with("/own.json") {
             if (s3.get(k) catch { e => fail from_s3(e) }) is .Some(b) {
@@ -206,7 +211,7 @@ fn list_cells(s3: S3) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.
     }
 }
 
-fn command() needs { Runtime, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Threads, std.sys.Unix, std.sys.Env } fails { Fail } {
+fn command() needs { Runtime, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Threads, std.sys.Unix, std.sys.Env, std.sys.TlsRoots } fails { Fail } {
     let args = std.os.args()
     let what = if args.len() > 0 { args[0].clone() } else { "" }
     if what == "sandbox" && args.len() == 4 {

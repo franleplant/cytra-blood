@@ -1,4 +1,4 @@
-/// The host calls of the application process.
+/// The host calls of the application.
 namespace cytra_node
 
 fn Ctx.cell(ctx: Ctx) -> u64 fails { Fail } {
@@ -115,7 +115,7 @@ fn Node.outer_call(n: Node, ctx: Ctx, code: u8, args: [u8]) -> std.bytes.Bytes n
             let event = if code == cytra.op.ACTOR_FETCH { cytra.op.EV_FETCH } else { cytra.op.EV_CALL }
             n.invoke(actor_key(class, name), event, args[r.at..args.len()], ctx.chain)?
         }
-        cytra.op.HTTP => outbound(args)?
+        cytra.op.HTTP => outbound(n, args)?
         cytra.op.ASSETS => {
             let _binding = r.str(args) catch { _ => fail malformed() }
             let q = cytra.codec.get_request(mut r, args) catch { _ => fail malformed() }
@@ -179,7 +179,7 @@ fn Node.queue_send(n: Node, ctx: Ctx, args: [u8]) -> std.bytes.Bytes needs { std
 }
 
 /// A bucket binding is a prefix of the fleet's own bucket.
-fn Node.r2_call(n: Node, prefix: str, code: u8, args: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.r2_call(n: Node, prefix: str, code: u8, args: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     let r = cytra.wire.Reader {}
     let key = "$prefix${r.str(args) catch { _ => fail malformed() }}"
     let out = std.bytes.Bytes.new()
@@ -201,24 +201,17 @@ fn Node.r2_call(n: Node, prefix: str, code: u8, args: [u8]) -> std.bytes.Bytes n
     out
 }
 
-/// A request to somewhere else. Only `http://` so far.
-fn outbound(args: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
+/// A request to somewhere else, over http or https.
+fn outbound(n: Node, args: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.Random } fails { Fail } {
     let r = cytra.wire.Reader {}
     let timeout = r.u64(args) catch { _ => fail malformed() }
     let q = cytra.codec.get_request(mut r, args) catch { _ => fail malformed() }
-    if !q.url.starts_with("http://") { fail failed("fetch: only http:// URLs are supported") }
-    let rest = q.url[7..q.url.len()].clone()
-    let slash = rest.find("/") ?? rest.find("?") ?? rest.len()
-    let host = rest[0..slash].clone()
-    let path = rest[slash..rest.len()].clone()
-    if !path.starts_with("/") { path = "/$path" }
-    let addr = resolve(host) catch { e => fail failed("fetch: $e") }
+    let .Some((secure, host, path)) = split_url(q.url) else { fail failed("fetch: ${q.url} is not an http:// or https:// URL") }
     let limit = if timeout == 0 { 25_000 } else { timeout }
-    let deadline = std.sys.Clock.now() + limit * 1_000_000
     let late = Fail { status: 504, message: "fetch: no complete response within $limit ms", kind: .FetchTimeout }
-    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: (limit / 1000).to_i64(), nsec: (limit % 1000 * 1_000_000).to_i64() })) catch { e => if e.kind is .TimedOut { fail late } else { fail failed("fetch: connect: ${e.kind}") } }
-    let c = web.Conn.new(move fd)
-    c.deadline_ns = deadline
+    let c = dial(host, secure, n.s3.roots, std.sys.Clock.now() + limit * 1_000_000) catch {
+        e => if e is .Timeout { fail late } else { fail failed("fetch: $e") }
+    }
     let out = web.Request { method: q.method.clone(), url: path, body: q.body.clone() }
     for h in q.headers { out.push_header(h.name, h.value) }
     let got = try round_trip(mut c, host, out)

@@ -45,7 +45,7 @@ pub enum Claim {
 }
 
 /// Reads who owns the cell, and takes it when nobody alive does.
-fn Node.claim(n: Node, key: str) -> Claim needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.claim(n: Node, key: str) -> Claim needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     let path = "${cell_dir(key)}/own.json"
     let me = n.options.id
     for _try in 0..8 {
@@ -70,14 +70,14 @@ fn Node.claim(n: Node, key: str) -> Claim needs { std.sys.Net, std.sys.Poll, std
 }
 
 /// The address of the other node that owns the cell now, if there is one.
-fn Node.other_owner(n: Node, key: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.other_owner(n: Node, key: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     let .Some(b) = n.s3.get("${cell_dir(key)}/own.json") catch { e => fail from_s3(e) } else { return .None }
     let o = read_json<Owner>(b)?
     if o.node == n.options.id { .None } else { n.live_address(o)? }
 }
 
 /// The address of an owner whose lease has not run out.
-fn Node.live_address(n: Node, o: Owner) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.live_address(n: Node, o: Owner) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     let .Some(b) = n.s3.get("nodes/${enc(o.node)}.json") catch { e => fail from_s3(e) } else { return .None }
     let l = read_json<Lease>(b)?
     if l.session == o.session && l.expires_ms + n.options.guard_ms > now_ms() { .Some(l.advertise) } else { .None }
@@ -86,7 +86,7 @@ fn Node.live_address(n: Node, o: Owner) -> Option<str> needs { std.sys.Net, std.
 struct History { changes: Changes, segments: u64 }
 
 /// Reads the chain of segments that ends at the newest epoch before `epoch`.
-fn Node.read_history(n: Node, key: str, epoch: u64) -> History needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.read_history(n: Node, key: str, epoch: u64) -> History needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     for attempt in 0..5 {
         match try n.read_history_once(key, epoch) {
             .Ok(h) => return h
@@ -98,7 +98,7 @@ fn Node.read_history(n: Node, key: str, epoch: u64) -> History needs { std.sys.N
     fail unavailable("unreachable")
 }
 
-fn Node.read_history_once(n: Node, key: str, epoch: u64) -> History needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.read_history_once(n: Node, key: str, epoch: u64) -> History needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     let dir = "${cell_dir(key)}/e"
     let all = n.s3.list(dir, std.u64.MAX) catch { e => fail from_s3(e) }
     // The epochs of the chain, newest first, each with the last transaction to read from it.
@@ -168,7 +168,7 @@ fn write_db(path: str, c: Changes) needs { std.sys.Fs } fails { std.sys.IoError 
 }
 
 /// Makes the cell of a pinned slot resident, or says where it lives. Called under the gate.
-fn Node.activate(n: Node, s: Slot, mut b: Body) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Fail } {
+fn Node.activate(n: Node, s: Slot, mut b: Body) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns } fails { Fail } {
     let key = b.key.clone()
     let path = db_path(n, key)
     let parked = Mutex.with(n.registry, { mut r => r.parked.remove(key) })
@@ -224,7 +224,7 @@ fn Node.activate(n: Node, s: Slot, mut b: Body) -> Option<str> needs { std.sys.N
 }
 
 /// The newest linked epoch before `epoch`.
-fn Node.last_epoch(n: Node, key: str, epoch: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.last_epoch(n: Node, key: str, epoch: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     let at = epoch - 1
     while at > 0 {
         if (n.s3.get("${epoch_dir(key, at)}/base.json") catch { e => fail from_s3(e) }) is .Some(_) { return at }
@@ -391,7 +391,7 @@ fn capture(s: Slot, mut b: Body) needs { std.sys.Fs } fails { Fail } {
 
 /// Returns once transaction `upto` is durable. One thread uploads for all that wait: what
 /// commits meanwhile goes out together in the next upload.
-pub fn Node.prove(n: Node, s: Slot, key: str, upto: Point) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+pub fn Node.prove(n: Node, s: Slot, key: str, upto: Point) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     while true {
         match s.next_step(upto)? {
             .Proven => return
@@ -435,7 +435,7 @@ fn Slot.next_step(s: Slot, upto: Point) -> Step fails { Fail } {
     })
 }
 
-fn Node.prove_pending(n: Node, s: Slot, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.prove_pending(n: Node, s: Slot, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     // A snapshot may hold this.
     s.upload.acquire(1)
     defer s.upload.release(1)
@@ -458,7 +458,7 @@ struct Upload { changes: Changes, own: str, epoch: u64, wake_at: Option<i64>, hi
 
 pub fn hint_key(at: i64, key: str) -> str { "wake/${pad(at.to_u64(), 16)}/${enc(key)}" }
 
-fn Node.upload(n: Node, key: str, u: Upload) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.upload(n: Node, key: str, u: Upload) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     // The hint goes first: a segment in the bucket means the hint for its alarm is there too.
     let moved = u.wake_at != u.hinted
     if moved && u.wake_at is .Some(at) {
@@ -470,13 +470,13 @@ fn Node.upload(n: Node, key: str, u: Upload) needs { std.sys.Net, std.sys.Poll, 
     if moved && u.hinted is .Some(old) { n.s3.delete(hint_key(old, key)) ?? () }
 }
 
-fn Node.still_mine(n: Node, key: str, own: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.still_mine(n: Node, key: str, own: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     let .Some(cur) = n.s3.get("${cell_dir(key)}/own.json") catch { e => fail from_s3(e) } else { fail unavailable("ownership record is gone") }
     if cur.etag != own { fail unavailable("another node took over $key") }
 }
 
 /// Uploads every page as one object and deletes the segments it replaces.
-fn Node.snapshot(n: Node, s: Slot, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Fail } {
+fn Node.snapshot(n: Node, s: Slot, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns } fails { Fail } {
     let upto = Mutex.with(s.body, { b => Point { epoch: b.epoch, txid: b.txid } })
     n.prove(s, key, upto)?
     s.upload.acquire(1)

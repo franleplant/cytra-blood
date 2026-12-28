@@ -1,4 +1,4 @@
-/// The encoding shared by the node, the application process and peer nodes: little-endian
+/// The encoding shared by the node, the sandbox process and peer nodes: little-endian
 /// integers and length-prefixed byte strings. Nothing here does I/O.
 namespace cytra.wire
 

@@ -1,0 +1,32 @@
+namespace cytra_node
+
+fn authorization(endpoint: str, token: str, path: str, query: str) -> str needs { std.sys.Net } fails { S3Error } {
+    let account = Account {
+        endpoint: endpoint.clone(), bucket: "fleet", zone: "us-east-1", token: token.clone(),
+        access: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    }
+    let s = S3.open(account, Shared.new(tls.TrustStore.new()))?
+    let q = web.Request {}
+    s.sign(mut q, path, query, 1_369_353_600)
+    S3.close(move s)
+    q.header("authorization") ?? ""
+}
+
+test "requests are signed as Amazon's documentation and SDK do" {
+    provide { std.sys.Net.Live } {
+        // The example "GET Bucket (List Objects)" of the Signature Version 4 documentation.
+        let list = authorization("https://examplebucket.s3.amazonaws.com", "", "/", "max-keys=2&prefix=J")?
+        assert list.ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+        // With temporary credentials, computed with botocore. No endpoint means Amazon S3.
+        let temporary = authorization("", "token/with+signs==", "/fleet", "list-type=2&max-keys=2&prefix=a%2Fb")?
+        assert temporary.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token,")
+        assert temporary.ends_with("Signature=08f13608f5cdd597edb490de08bc234b86af10cb992ff42486bbb481ceb12135")
+    }
+}
+
+test "URLs split into scheme, host and path" {
+    assert split_url("https://a.test:8443/x/y?z=/1") == .Some((true, "a.test:8443", "/x/y?z=/1"))
+    assert split_url("http://a.test?z=/1") == .Some((false, "a.test", "/?z=/1"))
+    assert split_url("https://a.test") == .Some((true, "a.test", "/"))
+    assert split_url("ftp://a.test/") is .None
+}

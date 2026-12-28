@@ -19,6 +19,8 @@ the load generator.
 | `chat`: WebSockets on three nodes, hibernation, lost nodes | 21 | 21 | 21 |
 | `queues`: batches, delays, retries, dead letters, concurrency, crashes | 23 | 23 | 23 |
 | `workflows`: steps, sleeps, retries, events, pausing, crashes | 49 | 49 | 49 |
+| `sandbox`: attacks by a hostile application | 73 | 73 | not run |
+| `tls`: https to the bucket and from actors, refused certificates | 17 | 17 | not run |
 
 What this does and does not show:
 
@@ -30,14 +32,20 @@ What this does and does not show:
 - The checks were written with the Blood version and found real faults in it. The worst: a node that
   was paused for longer than its lease answered 317 of 320 reads from its old copy after it woke up.
   The Rust version exits in that case. The Blood version now fences its actors.
-- A crash in application code differs. In the Rust version it ends one WebAssembly instance. Here it
-  ends the application's process on that node: every event running there fails or is retried, and
-  every actor there loses what it held in memory. Stored data is safe in both.
+- `tls` is not run on the Rust version because it accepts only the public authorities that are built
+  into it, and the checks make their own. The Blood version also passes the other seven suites with
+  its bucket behind https (`--tls`).
+- `sandbox` is not run on the Rust version because its attacks use the interface of the Blood version's
+  modules. In both versions a crash in application code ends one WebAssembly instance.
 
 ## Performance
 
 Medians of three runs of 2 seconds per workload, one node unless the name says otherwise. No request
 failed. Compare the columns, not the absolute numbers, which are this machine's.
+
+**The tables against Rust are from before the Blood version had a sandbox.** Its actors were native
+code then. [What the sandbox costs](#what-the-sandbox-costs) is measured separately below; expect the
+Blood columns to be lower by about that much.
 
 ### A bucket next door
 
@@ -85,14 +93,50 @@ Every answer of the bucket is delayed by 15 ms, which is closer to a real one. T
 | 3 nodes: write one actor every 100 ms | — | — | 32 / 32 | 4.55 / 6.04 |
 | 3 nodes: write 64 actors, 64 clients | 1,527 | 886 | 33 / 62 | 42 / 411 |
 
+### A bucket behind https
+
+The Blood version alone, with `local_s3` in memory and no delay; medians of three runs of 1.5
+seconds. Connections are kept open, so what is left is the encryption. The other workloads differ
+by less than their runs do.
+
+| Workload | http, req/s | https, req/s |
+|---|--:|--:|
+| Write one actor, 1 client | 2,362 | 2,298 |
+| Write 64 actors, 64 clients | 14,810 | 13,954 |
+| 3 nodes: write one actor, 1 client | 2,082 | 1,919 |
+| 3 nodes: write 64 actors, 64 clients | 11,312 | 11,027 |
+
+### What the sandbox costs
+
+The Blood version at `6667f1c`, where the application is a native process, against the version with the
+sandbox. Three runs of each in turn, 1.5 seconds per workload, on another machine with 4 virtual CPUs.
+The bucket is `local_s3 --memory`. Runs of the same program differ by 10 to 15%, so smaller differences
+mean nothing.
+
+| Workload | Native req/s | Sandbox req/s | Native p50 / p99, ms | Sandbox p50 / p99, ms |
+|---|--:|--:|--:|--:|
+| Entry point only, 32 clients | 77,561 | 57,339 | 0.37 / 1.00 | 0.54 / 1.20 |
+| Read one actor, 1 client | 2,155 | 2,075 | 0.45 / 0.79 | 0.46 / 0.85 |
+| Read 64 actors, 32 clients | 24,076 | 19,325 | 1.21 / 3.23 | 1.54 / 3.81 |
+| Write one actor, 1 client | 1,165 | 1,089 | 0.75 / 1.42 | 0.80 / 1.60 |
+| Write one actor, 32 clients | 2,757 | 2,335 | 7.75 / 54 | 9.33 / 63 |
+| Write 64 actors, 64 clients | 8,979 | 8,088 | 6.53 / 16 | 7.42 / 18 |
+| KV put, 32 clients | 6,922 | 6,373 | 3.57 / 26 | 4.03 / 18 |
+| First write of 1024 new actors, 32 clients | 959 | 612 | 31 / 62 | 50 / 101 |
+| D1 point query, 32 clients | 17,977 | 19,453 | 1.46 / 5.70 | 1.37 / 4.82 |
+| 3 nodes: write 64 actors, 64 clients | 7,259 | 8,361 | 8.45 / 17 | 7.16 / 16 |
+
+Start to first answer goes from 13 to 17 ms, and memory with about 1,100 actors resident from 334 to
+428 MB. `cytra deploy` takes 6 seconds for `counter`, nearly all of it in clang.
+
 ### Size and start
 
 | | Blood | Rust |
 |---|--:|--:|
-| `cytra` program | 6.3 MB | 61.2 MB |
-| `counter` application | 531 kB (native) | 173 kB (WebAssembly) |
+| `cytra` program | 7.3 MB | 61.2 MB |
+| `counter` application | 531 kB (native); now 339 kB (WebAssembly) | 173 kB (WebAssembly) |
 | Start to first answer, bucket next door | 12 ms | 91 ms |
-| Memory after start | 13 MB | 41 MB |
+| Memory after start | 14 MB | 41 MB |
 | Memory after the runs, about 1,100 actors resident | 347 MB | 382 MB |
 | Restart after `kill -9` with an empty disk, to the first write | 15 s | 12 s |
 
@@ -101,10 +145,10 @@ seconds here.
 
 ### Why
 
-- **Entry point and reads.** The Blood version calls native code over a Unix socket. The Rust version
-  runs WebAssembly in wasmtime, inside a sandbox, and that
-  is probably most of the difference. It buys safety: here the application must be code that you
-  trust.
+- **Entry point and reads.** Both versions now run WebAssembly and give each request to the entry point
+  a new instance, and the sandbox takes away only a part of the Blood version's lead. One reason may be
+  that it does not map a new instance's memory but copies the few pages back that the last request
+  wrote. Where the Rust version spends its time was not measured.
 - **Many writers on one actor.** Both versions do the same work for a lone write: one upload, then one
   read of the ownership record. The Rust version finishes that before the actor takes its next event,
   so writes to one actor go one at a time. The Blood version runs the next events meanwhile, holds

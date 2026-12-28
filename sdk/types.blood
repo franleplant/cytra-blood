@@ -1,5 +1,5 @@
 /// Write durable actors in Blood. An application is one program with a stateless entry point and
-/// any number of actor classes; see `Actor` and `App`.
+/// any number of actor classes; see `run`.
 namespace cytra
 
 @derive(std.Eq, Copy, std.Show) pub enum ErrorKind { Other, StepFailed, WaitTimeout, FetchTimeout, Suspended }

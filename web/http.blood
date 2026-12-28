@@ -12,6 +12,7 @@ const READ_CHUNK: u64 = 65_536
     TooLarge
     Timeout
     Closed
+    Tls(str)
 }
 
 pub struct Header { name: str, value: str }
@@ -39,20 +40,27 @@ pub linear struct Conn {
     /// Reads fail `Timeout` past this moment of `std.sys.Clock.now()`, in nanoseconds; 0 waits
     /// for ever.
     deadline_ns: u64 = 0
+    /// Holds one element once `start_tls` or `accept_tls` succeeded.
+    tls: Vec<Secure>
 }
 
 pub fn Conn.new(move fd: std.os.Fd) -> Conn {
-    Conn { fd: move fd, rx: std.bytes.Bytes.with_capacity(4096), at: 0, tx: std.bytes.Bytes.with_capacity(1024) }
+    Conn { fd: move fd, rx: std.bytes.Bytes.with_capacity(4096), at: 0, tx: std.bytes.Bytes.with_capacity(1024), tls: Vec.new_linear<Secure>() }
 }
 
 pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
-    let Conn { fd, rx, at, tx, deadline_ns } = move c
+    let Conn { fd, rx, at, tx, deadline_ns, tls } = move c
+    tls.drain_with({ move s => Secure.close(move s, fd) })
     std.sys.Net.close_quiet(move fd)
 }
 
-/// Gives the socket back, with any bytes read past the last message.
+/// Gives the socket of a connection without TLS back, with any bytes read past the last message.
 pub fn Conn.into_parts(move c: Conn) -> (std.os.Fd, std.bytes.Bytes) {
-    let Conn { fd, rx, at, tx, deadline_ns } = move c
+    let Conn { fd, rx, at, tx, deadline_ns, tls } = move c
+    tls.drain_with({ move s =>
+        let Secure { session, rx: _, tx: _ } = move s
+        session.abort()
+    })
     let rest = std.bytes.Bytes.new()
     rest.push_bytes(rx.view_of()[at..rx.len()])
     (move fd, rest)
@@ -95,8 +103,13 @@ fn fill(mut c: Conn) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } f
         c.rx.clear()
         c.at = 0
     }
-    if c.deadline_ns > 0 && !wait_readable(c.fd, c.deadline_ns) { fail Error.Timeout }
-    try { std.sys.Net.recv_upto(c.fd, mut c.rx, READ_CHUNK)? } catch { std.sys.IoError { kind, .. } => fail Error.Io("$kind") }
+    if c.tls.len() > 0 { return c.tls[0].read(c.fd, c.deadline_ns, mut c.rx)? }
+    receive(c.fd, c.deadline_ns, mut c.rx, READ_CHUNK)?
+}
+
+fn receive(fd: std.os.Fd, deadline_ns: u64, mut into: std.bytes.Bytes, most: u64) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if deadline_ns > 0 && !wait_readable(fd, deadline_ns) { fail Error.Timeout }
+    try { std.sys.Net.recv_upto(fd, mut into, most)? } catch { std.sys.IoError { kind, .. } => fail Error.Io("$kind") }
 }
 
 /// Waits until a read would not block. False past the deadline.
@@ -256,7 +269,7 @@ pub fn Conn.read_request(mut c: Conn) -> Received<Request> needs { std.sys.Net, 
     let method = h.first[0..sp1].clone()
     let url = h.first[sp1 + 1..sp2].clone()
     if find_header(h.headers, "expect") is .Some(_) {
-        send(c, "HTTP/1.1 100 Continue\r\n\r\n")?
+        send(mut c, "HTTP/1.1 100 Continue\r\n\r\n")?
     }
     let body = read_body(mut c, h, false)?
     let close = h.close || h.first.ends_with("1.0")
@@ -277,8 +290,12 @@ pub fn Conn.read_response(mut c: Conn, head_only: bool) -> Received<Response> ne
     Received { msg: Response { status, headers, body }, close }
 }
 
-fn send(c: Conn, bytes: [u8]) needs { std.sys.Net } fails { Error } {
-    try { std.sys.Net.send(c.fd, bytes)? } catch { std.sys.IoError { kind, .. } => fail Error.Io("$kind") }
+fn send(mut c: Conn, bytes: [u8]) needs { std.sys.Net } fails { Error } {
+    if c.tls.len() > 0 { c.tls[0].write(c.fd, bytes)? } else { send_raw(c.fd, bytes)? }
+}
+
+fn send_raw(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { Error } {
+    try { std.sys.Net.send(fd, bytes)? } catch { std.sys.IoError { kind, .. } => fail Error.Io("$kind") }
 }
 
 fn framing(name: str) -> bool {
@@ -305,13 +322,14 @@ fn put_headers(mut tx: std.bytes.Bytes, hs: Vec<Header>, keep_framing: bool) {
 }
 
 fn flush(mut c: Conn, body: [u8]) needs { std.sys.Net } fails { Error } {
-    if body.len() <= 65536 {
-        c.tx.push_bytes(body)
-        send(c, c.tx.view_of())?
-    } else {
-        send(c, c.tx.view_of())?
-        send(c, body)?
-    }
+    let small = body.len() <= 65536
+    if small { c.tx.push_bytes(body) }
+    // Taken out of `c` while it is sent.
+    let head = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+    let sent = try send(mut c, head.view_of())
+    c.tx = move head
+    sent?
+    if !small { send(mut c, body)? }
 }
 
 pub fn reason(status: u16) -> str {

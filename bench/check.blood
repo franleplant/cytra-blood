@@ -616,6 +616,15 @@ pub fn sandbox(mut f: Fleet, mut r: Report) needs { std.sys.Net, std.sys.Process
     r.reply("the attacker starts again", post(p, "/attacker/count", ""), 200, "1")
     r.reply("the entry point answers", post(p, "/-/count", ""), 200, "1")
     r.reply("it keeps nothing between requests", post(p, "/-/count", ""), 200, "1")
+    // Its instances are renewed and not made again; what one request left must be gone all the same.
+    let left: i64 = 0
+    for i in 0..60 {
+        let _ = post(p, "/-/hide", "correct horse battery")
+        if i % 20 == 19 { let _ = post(p, "/-/grow", "") }
+        if post(p, "/-/seek", "?correct horse battery").body != "0" || post(p, "/-/count", "").body != "1" { left += 1 }
+    }
+    r.num("nor does it leave anything in memory", left, 0)
+    r.reply("nor memory itself", post(p, "/-/grow", ""), 200, "127")
     let word = "?correct horse battery"
     r.reply("an actor hides a word", post(p, "/victim/hide", word[1..word.len()]), 200, "1")
     r.reply("it can find the word", post(p, "/victim/seek", word), 200, "1")

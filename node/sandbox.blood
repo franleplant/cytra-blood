@@ -193,14 +193,37 @@ fn translate(wasm: [u8], dir: str) -> std.bytes.Bytes needs { Runtime, std.sys.P
     std.sys.Fs.write_atomic("$dir/app.wasm", wasm) catch { e => fail io(e) }
     std.sys.Fs.write_atomic("$dir/abi.h", runtime_text(0).view_of()) catch { e => fail io(e) }
     std.sys.Fs.write_atomic("$dir/glue.c", runtime_text(1).view_of()) catch { e => fail io(e) }
-    let _ = tool("wasm2c", ["$dir/app.wasm", "-n", "guest", "--no-debug-names", "--disable-simd", "-o", "$dir/guest.c"], "Build Blood modules with BLOOD_CPU=-mno-simd128: SIMD is not supported.")?
-    let flags: Vec<str> = [
-        "-O2", "-shared", "-fPIC", "-fvisibility=hidden", "-DNDEBUG", "-w", "-Werror=implicit-function-declaration", "-Werror=int-conversion",
-        "-Werror=incompatible-pointer-types", "-ffp-contract=off", "-fno-strict-aliasing", "-fstack-clash-protection",
-        "$dir/guest.c", "$dir/glue.c", "-lm", "-o", "$dir/app.so"
-    ]
+    let _ = tool("wasm2c", ["$dir/app.wasm", "-n", "guest", "--no-debug-names", "--disable-simd", "--num-outputs=$PARTS", "-o", "$dir/guest.c"], "Build Blood modules with BLOOD_CPU=-mno-simd128: SIMD is not supported.")?
+    let cc = std.sys.Env.var("BLOOD_CC") ?? "clang"
+    let parts: Vec<str> = ["glue"]
+    for i in 0..PARTS { parts.push("guest_$i") }
+    compile(cc, dir, parts)?
+    let link: Vec<str> = ["-shared", "-lm", "-o", "$dir/app.so"]
+    for p in parts { link.push("$dir/$p.o") }
     // macOS refuses undefined symbols without being asked.
-    if self_path().starts_with("/proc/") { flags.push("-Wl,-z,defs") }
-    let _ = tool(std.sys.Env.var("BLOOD_CC") ?? "clang", flags, "The module may import something that the sandbox does not have, or lack cytra_open, cytra_event or memory.")?
+    if self_path().starts_with("/proc/") { link.push("-Wl,-z,defs") }
+    let _ = tool(cc, link, "The module may import something that the sandbox does not have.")?
     read_file("$dir/app.so")?
+}
+
+/// The C is compiled in this many parts at once, which for an example takes 6 s and not 14.
+const PARTS: u64 = 4
+
+fn compile(cc: str, dir: str, parts: Vec<str>) needs { std.sys.Process } fails { Fail } {
+    let running = Vec.new_linear<std.sys.IoChild>()
+    defer running.drain_with({ move c => std.sys.IoChild.abort(move c) })
+    for p in parts {
+        let cmd = std.sys.command(cc)
+        cmd.args = [
+            "-c", "-O2", "-fPIC", "-fvisibility=hidden", "-DNDEBUG", "-w", "-Werror=implicit-function-declaration", "-Werror=int-conversion",
+            "-Werror=incompatible-pointer-types", "-ffp-contract=off", "-fno-strict-aliasing", "-fstack-clash-protection",
+            "$dir/$p.c", "-o", "$dir/$p.o"
+        ]
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        running.push_linear(std.sys.spawn_io(cmd, options) catch { e => fail failed("$cc: ${e.kind}") })
+    }
+    for i in 0..running.len() {
+        let end = running[i].wait_within(600_000_000_000) catch { e => fail failed("$cc: ${e.kind}") }
+        if !(end is .Some(.Code { code: 0 })) { fail failed("$cc failed. The module may lack cytra_open, cytra_event or memory, or give them other types.") }
+    }
 }

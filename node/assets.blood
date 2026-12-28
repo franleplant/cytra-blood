@@ -286,7 +286,7 @@ fn App.answer(a: App, q: cytra.Request, public: bool) -> Answer {
 }
 
 /// The asset that answers a request; `None` when a public request is the application's to answer.
-pub fn Node.asset(n: Node, q: cytra.Request, public: bool) -> Option<cytra.Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+pub fn Node.asset(n: Node, q: cytra.Request, public: bool) -> Option<cytra.Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     match Mutex.with(n.app, { a => a.answer(q, public) }) {
         .Pass => .None
         .Reply(r) => .Some(r)
@@ -297,7 +297,7 @@ pub fn Node.asset(n: Node, q: cytra.Request, public: bool) -> Option<cytra.Respo
     }
 }
 
-fn Node.asset_body(n: Node, digest: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fail } {
+fn Node.asset_body(n: Node, digest: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Fail } {
     if Mutex.with(n.assets, { c => c.bodies.get_cloned(digest) }) is .Some(b) { return b }
     let .Some(got) = n.s3.get("deploy-assets/$digest") catch { e => fail from_s3(e) } else { fail unavailable("asset $digest is missing from the bucket") }
     Mutex.with(n.assets, { mut c =>

@@ -5,8 +5,12 @@
 ///
 /// --migrate is for the Rust version, where `cytra d1 migrations apply` is a command.
 ///
-/// Suites: counter, failover, cron, assets, chat, queues, workflows, sandbox (all by default;
-/// the last not with --migrate). Two runs at
+/// --tls puts the bucket behind https, for a version that takes its authorities from SSL_CERT_FILE;
+/// it needs the `openssl` program. The Rust version has its own list, so --tls and the suite `tls`
+/// are not for it.
+///
+/// Suites: counter, failover, cron, assets, chat, queues, workflows, sandbox (all by default; the last
+/// not with --migrate, for it is about this version's own interface), and tls. Two runs at
 /// once need different --dir and --port; a run uses the 40 ports from --port on.
 namespace bench
 
@@ -22,7 +26,7 @@ fn absolute(path: str) -> str needs { std.sys.Env } {
 }
 
 fn suite(name: str, o: Options, mut r: Report) needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Threads } fails { Bad } {
-    let f = Fleet.open(o, [])?
+    let f = Fleet.open(Options { tls: o.tls || name == "tls", ..o.clone() }, [])?
     defer Fleet.close(move f)
     match name {
         "counter" => counter(mut f, mut r)?
@@ -33,6 +37,7 @@ fn suite(name: str, o: Options, mut r: Report) needs { std.sys.Net, std.sys.Proc
         "queues" => queues(mut f, mut r)?
         "workflows" => workflows(mut f, mut r)?
         "sandbox" => sandbox(mut f, mut r)?
+        "tls" => https(mut f, mut r)?
         _ => fail bad("no suite $name")
     }
 }
@@ -45,6 +50,7 @@ pub fn main() -> u8 {
             cytra: flag("--cytra", "bin/cytra"), examples: absolute(flag("--examples", "examples")), s3: flag("--s3", "bin/local_s3"),
             dir: flag("--dir", "/tmp/cytra-bench"), port: (std.num.parse_u64(flag("--port", "9100")) ?? 9100).to_u16(),
             s3_memory: args.contains("--s3-memory"), s3_log: args.contains("--s3-log"),
+            tls: args.contains("--tls"),
             migrate: args.contains("--migrate"),
             s3_delay_ms: std.num.parse_u64(flag("--s3-delay-ms", "0")) ?? 0
         }
